@@ -48,9 +48,42 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
-            <!-- Accept web links without embedding any comic-site domain in the
-                 app. After launch, installed source scripts decide whether a URL
-                 is supported through comic.link.domains and comic.link.linkToId. -->
+            <!-- Explicit host filters let Android list these domains under
+                 the app's "Open supported links" settings on Android 12+.
+                 These third-party sites do not host assetlinks.json for this
+                 app, so Android cannot verify/auto-open them; users must enable
+                 the links manually once in system settings. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="e-hentai.org"
+                    android:pathPrefix="/g/" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="exhentai.org"
+                    android:pathPrefix="/g/" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="nhentai.net"
+                    android:pathPrefix="/g/" />
+            </intent-filter>
+            <!-- Accept web links without embedding any other comic-site domain
+                 in the app. After launch, installed source scripts decide
+                 whether a URL is supported through comic.link.domains and
+                 comic.link.linkToId. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -59,25 +92,6 @@
                 <data android:scheme="https" />
             </intent-filter>
         </activity>
-       <!-- 深度链接支持：让外部链接能跳转到 VeneraX -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="https" android:host="nhentai.net" android:pathPrefix="/g" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="https" android:host="e-hentai.org" android:pathPrefix="/g" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="https" android:host="exhentai.org" android:pathPrefix="/g" />
-            </intent-filter>
         <!-- Launcher icon presets. One alias enabled at a time; plugin applies
              the switch on onTaskRemoved (takes effect next cold start). Default
              is an alias too: plugin can't restore via null, so always switch by
