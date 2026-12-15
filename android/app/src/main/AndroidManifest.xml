@@ -59,18 +59,24 @@
                 <data android:scheme="https" />
             </intent-filter>
         </activity>
-        <!-- e-hentai / exhentai 深度链接，便于系统「支持的链接」里出现域名 -->
+       <!-- 深度链接支持：让外部链接能跳转到 VeneraX -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="https" android:host="e-hentai.org" android:pathPrefix="/g/" />
+                <data android:scheme="https" android:host="nhentai.net" android:pathPrefix="/g" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="https" android:host="exhentai.org" android:pathPrefix="/g/" />
+                <data android:scheme="https" android:host="e-hentai.org" android:pathPrefix="/g" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="exhentai.org" android:pathPrefix="/g" />
             </intent-filter>
         <!-- Launcher icon presets. One alias enabled at a time; plugin applies
              the switch on onTaskRemoved (takes effect next cold start). Default
