@@ -58,30 +58,43 @@ class _SwitchSettingState extends State<_SwitchSetting> {
     }
 
     return ListTile(
-      title: Text(widget.title),
+      title: _SettingLabel(
+        title: widget.title,
+        keys: [widget.settingKey],
+        comicId: widget.comicId,
+        sourceKey: widget.comicSource,
+        useDeviceSettings: widget.useDeviceSettings,
+        onReset: () {
+          if (mounted) setState(() {});
+          widget.onChanged?.call();
+        },
+      ),
       subtitle: widget.subtitle == null ? null : Text(widget.subtitle!),
       trailing: Switch(
         value: value,
         onChanged: widget.enabled
             ? (value) {
-          setState(() {
-            if (widget.comicId != null) {
-              appdata.settings.setReaderSetting(
-                widget.comicId!,
-                widget.comicSource!,
-                widget.settingKey,
-                value,
-              );
-            } else if (widget.useDeviceSettings) {
-              appdata.settings.setDeviceReaderSetting(widget.settingKey, value);
-            } else {
-              appdata.settings[widget.settingKey] = value;
-            }
-          });
-          appdata.saveData().then((_) {
-            widget.onChanged?.call();
-          });
-        }
+                setState(() {
+                  if (widget.comicId != null) {
+                    appdata.settings.setReaderSetting(
+                      widget.comicId!,
+                      widget.comicSource!,
+                      widget.settingKey,
+                      value,
+                    );
+                  } else if (widget.useDeviceSettings) {
+                    appdata.settings.setDeviceReaderSetting(
+                      widget.settingKey,
+                      value,
+                    );
+                  } else {
+                    appdata.settings[widget.settingKey] = value;
+                  }
+                });
+                appdata.saveData().then((_) {
+                  widget.onChanged?.call();
+                });
+              }
             : null,
       ),
     );
@@ -137,6 +150,7 @@ class _PageTurnModeSettingState extends State<_PageTurnModeSetting> {
       appdata.settings[key] = value;
     }
   }
+
   @override
   Widget build(BuildContext context) {
     final enabled = _read('enableTapToTurnPages') == true;
@@ -144,8 +158,8 @@ class _PageTurnModeSettingState extends State<_PageTurnModeSetting> {
     final current = !enabled
         ? 'off'
         : reverse
-            ? 'reverse'
-            : 'normal';
+        ? 'reverse'
+        : 'normal';
     final options = {
       'off': "Off".tl,
       'normal': "Tap to turn Pages".tl,
@@ -171,7 +185,18 @@ class _PageTurnModeSettingState extends State<_PageTurnModeSetting> {
     }
 
     return ListTile(
-      title: Text("Page turn mode".tl),
+      title: _SettingLabel(
+        title: "Page turn mode".tl,
+        keys: const ['enableTapToTurnPages', 'reverseTapToTurnPages'],
+        comicId: widget.comicId,
+        sourceKey: widget.comicSource,
+        useDeviceSettings: widget.useDeviceSettings,
+        onReset: () {
+          if (mounted) setState(() {});
+          widget.onChanged?.call('enableTapToTurnPages');
+          widget.onChanged?.call('reverseTapToTurnPages');
+        },
+      ),
       trailing: Select(
         current: options[current],
         values: options.values.toList(),
@@ -217,7 +242,7 @@ class SelectSetting extends StatelessWidget {
       width: double.infinity,
       child: LayoutBuilder(
         builder: (context, constraints) {
-          if (constraints.maxWidth < 450) {
+          if (App.isMobile || constraints.maxWidth < 450) {
             return _DoubleLineSelectSettings(
               title: title,
               settingKey: settingKey,
@@ -293,13 +318,28 @@ class _DoubleLineSelectSettingsState extends State<_DoubleLineSelectSettings> {
         : appdata.settings[widget.settingKey];
 
     return ListTile(
-      title: Row(
+      title: _SettingLabel(
+        title: widget.title,
+        keys: [widget.settingKey],
+        comicId: widget.comicId,
+        sourceKey: widget.comicSource,
+        useDeviceSettings: widget.useDeviceSettings,
+        onReset: () {
+          if (mounted) setState(() {});
+          widget.onChanged?.call();
+        },
+      ),
+      subtitle: Text(widget.optionTranslation[value] ?? "None".tl),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Text(widget.title),
-          const SizedBox(width: 4),
           if (widget.help != null)
-            Button.icon(
-              size: 18,
+            IconButton(
+              tooltip: "Help".tl,
+              iconSize: 18,
+              color: context.colorScheme.primary,
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              visualDensity: VisualDensity.standard,
               icon: const Icon(Icons.help_outline),
               onPressed: () {
                 showDialog(
@@ -321,36 +361,78 @@ class _DoubleLineSelectSettingsState extends State<_DoubleLineSelectSettings> {
                 );
               },
             ),
+          const Icon(Icons.arrow_drop_down),
         ],
       ),
-      subtitle: Text(widget.optionTranslation[value] ?? "None"),
-      trailing: const Icon(Icons.arrow_drop_down),
       onTap: () {
         var renderBox = context.findRenderObject() as RenderBox;
         var offset = renderBox.localToGlobal(Offset.zero);
         var size = renderBox.size;
         var rect = offset & size;
-        showMenu(
-          elevation: 3,
-          color: context.brightness == Brightness.light
-              ? const Color(0xFFF6F6F6)
-              : const Color(0xFF1E1E1E),
-          context: context,
-          position: RelativeRect.fromRect(
-            rect,
-            Offset.zero & MediaQuery.of(context).size,
-          ),
-          items: widget.optionTranslation.keys
-              .map(
-                (key) => PopupMenuItem(
-                  value: key,
-                  height: App.isMobile ? 46 : 40,
-                  child: Text(widget.optionTranslation[key]!),
+        final selection = App.isMobile
+            ? showModalBottomSheet<String>(
+                context: context,
+                useSafeArea: true,
+                showDragHandle: true,
+                isScrollControlled: true,
+                builder: (sheetContext) => SafeArea(
+                  top: false,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.7,
+                    ),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+                            child: Text(
+                              widget.title,
+                              style: const TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          for (final entry in widget.optionTranslation.entries)
+                            ListTile(
+                              title: Text(entry.value),
+                              selected: entry.key == value,
+                              trailing: entry.key == value
+                                  ? const Icon(Icons.check)
+                                  : null,
+                              onTap: () =>
+                                  Navigator.pop(sheetContext, entry.key),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               )
-              .toList(),
-        ).then((value) {
-          if (value != null) {
+            : showMenu<String>(
+                elevation: 3,
+                color: context.brightness == Brightness.light
+                    ? const Color(0xFFF6F6F6)
+                    : const Color(0xFF1E1E1E),
+                context: context,
+                position: RelativeRect.fromRect(
+                  rect,
+                  Offset.zero & MediaQuery.of(context).size,
+                ),
+                items: widget.optionTranslation.keys
+                    .map(
+                      (key) => PopupMenuItem(
+                        value: key,
+                        height: App.isMobile ? 46 : 40,
+                        child: Text(widget.optionTranslation[key]!),
+                      ),
+                    )
+                    .toList(),
+              );
+        selection.then((value) {
+          if (value != null && mounted) {
             setState(() {
               if (widget.comicId != null) {
                 appdata.settings.setReaderSetting(
@@ -426,7 +508,19 @@ class _EndSelectorSelectSettingState extends State<_EndSelectorSelectSetting> {
     return ListTile(
       title: Row(
         children: [
-          Text(widget.title),
+          Expanded(
+            child: _SettingLabel(
+              title: widget.title,
+              keys: [widget.settingKey],
+              comicId: widget.comicId,
+              sourceKey: widget.comicSource,
+              useDeviceSettings: widget.useDeviceSettings,
+              onReset: () {
+                if (mounted) setState(() {});
+                widget.onChanged?.call();
+              },
+            ),
+          ),
           const SizedBox(width: 4),
           if (widget.help != null)
             Button.icon(
@@ -493,9 +587,12 @@ class _SliderSetting extends StatefulWidget {
     this.comicId,
     this.comicSource,
     this.useDeviceSettings = false,
+    this.description,
   });
 
   final String title;
+
+  final String? description;
 
   final String settingsIndex;
 
@@ -518,6 +615,20 @@ class _SliderSetting extends StatefulWidget {
 }
 
 class _SliderSettingState extends State<_SliderSetting> {
+  bool _needsSave = false;
+
+  void _save() {
+    if (!_needsSave) return;
+    _needsSave = false;
+    appdata.saveData();
+  }
+
+  @override
+  void dispose() {
+    _save();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     var raw = widget.comicId != null
@@ -547,83 +658,92 @@ class _SliderSettingState extends State<_SliderSetting> {
         ? 0
         : widget.interval.toString().split('.').last.length;
     return ListTile(
-      title: Text(widget.title, softWrap: true, maxLines: 2),
+      title: _SettingLabel(
+        title: widget.title,
+        keys: [widget.settingsIndex],
+        comicId: widget.comicId,
+        sourceKey: widget.comicSource,
+        useDeviceSettings: widget.useDeviceSettings,
+        onReset: () {
+          if (mounted) setState(() {});
+          widget.onChanged?.call();
+        },
+      ),
       trailing: Text(
         value.toInt() == value
             ? value.toInt().toString()
             : value.toStringAsFixed(fractionDigits),
         style: ts.s12,
       ),
-      subtitle: Slider(
-        value: value,
-        onChanged: (value) {
-          if (value.toInt() == value) {
-            setState(() {
-              if (widget.comicId != null) {
-                appdata.settings.setReaderSetting(
-                  widget.comicId!,
-                  widget.comicSource!,
-                  widget.settingsIndex,
-                  value.toInt(),
-                );
-              } else if (widget.useDeviceSettings) {
-                appdata.settings.setDeviceReaderSetting(
-                  widget.settingsIndex,
-                  value.toInt(),
-                );
-              } else {
-                appdata.settings[widget.settingsIndex] = value.toInt();
-              }
-              appdata.saveData();
-            });
-          } else {
-            // Slider emits values with floating-point accumulation error
-            // (e.g. 5.699999999999). Snap to the nearest interval step so the
-            // stored and displayed value stays clean.
-            final steps = ((value - widget.min) / widget.interval).round();
-            value = double.parse(
-              (widget.min + steps * widget.interval).toStringAsFixed(4),
-            );
-            setState(() {
-              if (widget.comicId != null) {
-                appdata.settings.setReaderSetting(
-                  widget.comicId!,
-                  widget.comicSource!,
-                  widget.settingsIndex,
-                  value,
-                );
-              } else if (widget.useDeviceSettings) {
-                appdata.settings.setDeviceReaderSetting(
-                  widget.settingsIndex,
-                  value,
-                );
-              } else {
-                appdata.settings[widget.settingsIndex] = value;
-              }
-              appdata.saveData();
-            });
-          }
-          widget.onChanged?.call();
-        },
-        divisions: ((widget.max - widget.min) / widget.interval).toInt(),
-        min: widget.min,
-        max: widget.max,
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (widget.description != null)
+            Text(
+              widget.description!,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          Slider(
+            value: value,
+            onChanged: (value) {
+              final steps = ((value - widget.min) / widget.interval).round();
+              final snapped = double.parse(
+                (widget.min + steps * widget.interval)
+                    .clamp(widget.min, widget.max)
+                    .toStringAsFixed(4),
+              );
+              final num stored = snapped == snapped.roundToDouble()
+                  ? snapped.toInt()
+                  : snapped;
+              setState(() {
+                _needsSave = true;
+                if (widget.comicId != null) {
+                  appdata.settings.setReaderSetting(
+                    widget.comicId!,
+                    widget.comicSource!,
+                    widget.settingsIndex,
+                    stored,
+                  );
+                } else if (widget.useDeviceSettings) {
+                  appdata.settings.setDeviceReaderSetting(
+                    widget.settingsIndex,
+                    stored,
+                  );
+                } else {
+                  appdata.settings[widget.settingsIndex] = stored;
+                }
+              });
+              widget.onChanged?.call();
+            },
+            onChangeEnd: (_) => _save(),
+            divisions: ((widget.max - widget.min) / widget.interval).toInt(),
+            min: widget.min,
+            max: widget.max,
+          ),
+        ],
       ),
     );
   }
 }
 
 class _PopupWindowSetting extends StatelessWidget {
-  const _PopupWindowSetting({required this.title, required this.builder});
+  const _PopupWindowSetting({
+    required this.title,
+    required this.builder,
+    this.subtitle,
+  });
 
   final Widget Function() builder;
 
   final String title;
 
+  final String? subtitle;
+
   @override
   Widget build(BuildContext context) {
     return ListTile(
       title: Text(title),
+      subtitle: subtitle == null ? null : Text(subtitle!),
       trailing: const Icon(Icons.arrow_right),
       onTap: () {
         showPopUpWidget(App.rootContext, builder());
@@ -715,14 +835,42 @@ class _MultiPagesFilterState extends State<_MultiPagesFilter> {
     return PopUpWidgetScaffold(
       title: widget.title,
       tailing: [
-        if (keys.length < widget.pages.length)
+        if (canAddMore)
           TextButton.icon(
             label: Text("Add".tl),
             icon: const Icon(Icons.add),
             onPressed: showAddDialog,
           ),
       ],
-      body: view,
+      body: keys.isEmpty ? buildEmpty() : view,
+    );
+  }
+
+  // Stale keys of removed sources don't count toward what is left to add.
+  bool get canAddMore => widget.pages.keys.any((k) => !keys.contains(k));
+
+  Widget buildEmpty() {
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.playlist_add,
+            size: 64,
+            color: context.colorScheme.outline,
+          ),
+          const SizedBox(height: 16),
+          Text("No items".tl, style: ts.s16),
+          if (canAddMore) ...[
+            const SizedBox(height: 24),
+            FilledButton.icon(
+              icon: const Icon(Icons.add),
+              label: Text("Add".tl),
+              onPressed: showAddDialog,
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -764,26 +912,34 @@ class _MultiPagesFilterState extends State<_MultiPagesFilter> {
           builder: (context, setState) {
             return ContentDialog(
               title: "Add".tl,
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: canAdd.entries
-                    .map(
-                      (e) => CheckboxListTile(
-                        value: selected.contains(e.key),
-                        title: Text(e.value),
-                        key: Key(e.key),
-                        onChanged: (value) {
-                          setState(() {
-                            if (value!) {
-                              selected.add(e.key);
-                            } else {
-                              selected.remove(e.key);
-                            }
-                          });
-                        },
-                      ),
-                    )
-                    .toList(),
+              // Cap the list so the buttons stay on screen with many entries.
+              content: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: (context.height * 0.6).clamp(160.0, 480.0),
+                ),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: canAdd.entries
+                        .map(
+                          (e) => CheckboxListTile(
+                            value: selected.contains(e.key),
+                            title: Text(e.value),
+                            key: Key(e.key),
+                            onChanged: (value) {
+                              setState(() {
+                                if (value!) {
+                                  selected.add(e.key);
+                                } else {
+                                  selected.remove(e.key);
+                                }
+                              });
+                            },
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ),
               ),
               actions: [
                 if (selected.length < canAdd.length)
@@ -851,46 +1007,8 @@ class _CallbackSetting extends StatelessWidget {
     return ListTile(
       title: Text(title),
       subtitle: subtitle == null ? null : Text(subtitle!),
-      trailing: Button.normal(
-        onPressed: callback,
-        child: Text(actionTitle),
-      ).fixHeight(28),
+      trailing: TextButton(onPressed: callback, child: Text(actionTitle)),
       onTap: callback,
-    );
-  }
-}
-
-/// Collapsible settings group with a leading icon. Shared by every settings
-/// page so the header font ([ts.bold.s18]) and padding stay consistent.
-class _SettingsExpansionTile extends StatelessWidget {
-  const _SettingsExpansionTile({
-    this.expansionKey,
-    required this.title,
-    required this.icon,
-    required this.children,
-    this.initiallyExpanded = false,
-  });
-
-  final Key? expansionKey;
-
-  final String title;
-
-  final IconData icon;
-
-  final List<Widget> children;
-
-  final bool initiallyExpanded;
-
-  @override
-  Widget build(BuildContext context) {
-    return ExpansionTile(
-      key: expansionKey,
-      initiallyExpanded: initiallyExpanded,
-      tilePadding: const EdgeInsets.symmetric(horizontal: 16),
-      childrenPadding: const EdgeInsets.only(bottom: 8),
-      leading: Icon(icon),
-      title: Text(title, style: ts.bold.s18),
-      children: children,
     );
   }
 }

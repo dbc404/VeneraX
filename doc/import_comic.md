@@ -15,8 +15,9 @@ you can restore the local database by scanning the current local path.
 - It does not copy files or add favorites.
 - Duplicates (same title or directory) are skipped.
 
-Make sure the local storage path in Settings points to the folder that contains
-the downloaded comics before running this.
+Before running this, check Settings → Downloads & storage → Storage locations →
+"Storage Path for local comics". It must point to the folder containing the
+downloaded comics. Use "Set New Storage Path" on the same page to change it.
 
 ## Comic Directory
 
@@ -61,6 +62,23 @@ Otherwise, the first image will be considered as the cover image.
 
 The name of directory will be used as comic title. And the name of chapter directory will be used as chapter title.
 
+## PDF
+
+Choose **Import files** for a PDF or a ZIP containing multiple PDFs. To import
+separate volumes together, choose **Import folder** and select the folder
+that directly contains the PDFs. Each PDF becomes one comic named after the
+file. Pages keep their original order, and the first page serves as the cover.
+
+On iPhone and iPad, **Import files** also lets you select multiple PDFs or
+comic archives at once. Try this if the system picker does not return the
+selected folder. If some files fail, successfully imported comics stay in your library.
+
+Pages are converted to PNG images in the app local path, even when
+**Copy to app local path** is unchecked. The source PDF is unchanged and is no longer needed
+after import. Conversion requires additional storage and may take time for large
+documents. Images are rendered at up to 144 dpi, with the longest edge capped at
+2400 pixels. PDFs that require a password are not supported.
+
 ## Archive
 
 VeneraX supports importing comics from archive files.
@@ -79,6 +97,7 @@ Inside the archive, any of these layouts works:
   file. Every subdirectory is then imported as its own comic.
 - Archives nested inside the archive, so a folder of `.cbz` files zipped
   together imports every comic it contains.
+- PDF volumes, each imported as a separate comic.
 
 Image extensions are matched case-insensitively, and pages are sorted in
 natural order (`2.jpg` before `10.jpg`), so archives that don't zero-pad page

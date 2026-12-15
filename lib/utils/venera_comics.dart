@@ -1,11 +1,18 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
+import 'package:flutter_saf/flutter_saf.dart' show AndroidFile;
+import 'package:path/path.dart' as p;
 
 import 'package:venera/foundation/app.dart';
+import 'package:venera/foundation/comic_collection_store.dart';
+import 'package:venera/foundation/comic_cover_store.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
+import 'package:venera/foundation/image_translation/translation_store.dart';
 import 'package:venera/foundation/local.dart';
-import 'package:venera/utils/archive.dart';
+import 'package:venera/utils/data.dart';
+import 'package:venera/utils/file_type.dart';
 import 'package:venera/utils/io.dart';
 import 'package:zip_flutter/zip_flutter.dart';
 
@@ -90,11 +97,43 @@ class VeneraComicEntry {
   };
 }
 
+String _archiveRelative(String relative) {
+  final portable = relative.replaceAll('\\', '/');
+  if (portable.isEmpty ||
+      p.posix.isAbsolute(portable) ||
+      p.windows.isAbsolute(relative) ||
+      portable.split('/').contains('..') ||
+      portable.contains(':') ||
+      portable.contains('\u0000')) {
+    throw const FormatException('Invalid comic archive path');
+  }
+  final normalized = p.posix.normalize(portable);
+  if (normalized == '.') {
+    throw const FormatException('Invalid comic archive path');
+  }
+  return normalized;
+}
+
+String _archivePath(String root, String relative) =>
+    FilePath.join(root, _archiveRelative(relative));
+
+/// Matches stored source keys even when a selected comic's source is uninstalled.
+List<(String, String)> translationComicsForExport(Iterable<LocalComic> comics) {
+  final selected = {for (final comic in comics) (comic.comicType, comic.id)};
+  return {
+    for (final comic in TranslationStore().comics)
+      if (selected.contains((ComicType.fromKey(comic.sourceKey), comic.comicId)))
+        (comic.sourceKey, comic.comicId),
+  }.toList();
+}
+
 /// Packs selected comics into a .venera_comics zip file.
 /// Returns the created file in cache directory.
 Future<File> exportVeneraComics(
   List<LocalComic> comics, {
   bool includeImages = true,
+  bool includeTranslations = true,
+  bool includeCustomCovers = true,
   void Function(int current, int total)? onProgress,
   void Function(ExportPhase phase, String? detail)? onPhase,
 }) async {
@@ -113,6 +152,8 @@ Future<File> exportVeneraComics(
     exportDir.deleteSync(recursive: true);
   }
   exportDir.createSync(recursive: true);
+  File? archiveFile;
+  var completed = false;
   try {
     // Build manifest
     final entries = <VeneraComicEntry>[];
@@ -139,29 +180,53 @@ Future<File> exportVeneraComics(
     final manifestFile = File(FilePath.join(exportDir.path, 'manifest.json'));
     manifestFile.writeAsStringSync(jsonEncode(manifest.toJson()));
 
+    final coverChoices = includeCustomCovers
+        ? await ComicCoverStore.forExport(collectionIds: comics.map((c) => c.id).toSet())
+        : const {};
+    final collectionCovers = coverChoices[ComicCollectionStore.settingsKey] as Map?;
+    final comicCovers = coverChoices[ComicCoverStore.settingsKey] as Map?;
+    final storedSources = {
+      for (final key in comicCovers?.keys.whereType<String>() ?? const <String>[])
+        ComicCoverStore.sourceType(key): key,
+    };
     // Write each comic
     for (var i = 0; i < comics.length; i++) {
       final comic = comics[i];
       final entry = entries[i];
       onPhase?.call(ExportPhase.processing, comic.title);
       final comicDir = Directory(
-        FilePath.join(
-          exportDir.path,
-          'comics',
+        _archivePath(
+          FilePath.join(exportDir.path, 'comics'),
           '${comic.id}_${comic.comicType.value}',
         ),
       );
       comicDir.createSync(recursive: true);
 
+      final sourceKey = storedSources[comic.comicType] ?? comic.comicType.sourceKey;
+      final choices = ComicCollectionStore.isCollectionSourceKey(sourceKey)
+          ? collectionCovers
+          : comicCovers?[sourceKey] as Map?;
+      final customCover = choices?[comic.id];
+      if (customCover is String) {
+        final file = ComicCoverStore.fileFor(customCover);
+        if (file != null) {
+          final dir = Directory(FilePath.join(exportDir.path, ComicCollectionStore.coverDirName));
+          await dir.create(recursive: true);
+          await file.copy(FilePath.join(dir.path, file.name));
+        }
+      }
       // Write meta.json
       final meta = <String, dynamic>{
         'id': comic.id,
         'title': comic.title,
         'subtitle': comic.subtitle,
+        'description': comic.description,
         'tags': comic.tags,
         'directory': comic.directory,
         'chapters': comic.chapters?.toJson(),
-        'cover': comic.cover,
+        if (comic.cover.isNotEmpty) 'cover': comic.cover,
+        if (customCover is String) 'customCover': customCover,
+        if (customCover is String) 'coverSourceKey': sourceKey,
         'comicType': comic.comicType.value,
         'downloadedChapters': comic.downloadedChapters,
         'createdAt': comic.createdAt.millisecondsSinceEpoch,
@@ -173,35 +238,59 @@ Future<File> exportVeneraComics(
       // Copy cover. Use async copyMem (not copySync) so the per-image byte work
       // yields to the event loop instead of freezing the UI on a large export
       // (issue #54), and so it works for SAF-backed files.
-      final coverFile = comic.coverFile;
-      if (coverFile.existsSync()) {
-        await coverFile.copyMem(FilePath.join(comicDir.path, comic.cover));
+      final coverFile = comic.cover.isEmpty ? null : File(_archivePath(comic.baseDir, comic.cover));
+      if (coverFile != null && coverFile.existsSync()) {
+        final destination = File(_archivePath(comicDir.path, comic.cover));
+        await destination.parent.create(recursive: true);
+        await coverFile.copyMem(destination.path);
       }
 
       // Copy chapter images if needed
       if (entry.hasImages) {
-        final baseDir = Directory(comic.baseDir);
-        if (baseDir.existsSync()) {
-          for (final entity in baseDir.listSync()) {
-            if (entity is Directory) {
-              final chapterId = entity.name;
-              final destChapter = Directory(
-                FilePath.join(comicDir.path, chapterId),
+        for (final chapterId
+            in comic.hasChapters ? comic.downloadedChapters : ['']) {
+          final source = Directory(comic.chapterDirectory(chapterId));
+          if (!source.existsSync()) continue;
+          final destination = comic.hasChapters
+              ? Directory(
+                  FilePath.join(
+                    comicDir.path,
+                    LocalManager.getChapterDirectoryName(chapterId),
+                  ),
+                )
+              : comicDir;
+          destination.createSync(recursive: true);
+          for (final entity in source.listSync()) {
+            if (entity is File &&
+                !entity.name.startsWith('cover.') &&
+                FileType.fromExtension(
+                  entity.extension.toLowerCase(),
+                ).mime.startsWith('image/')) {
+              await entity.copyMem(
+                FilePath.join(destination.path, entity.name),
               );
-              destChapter.createSync();
-              for (final file in entity.listSync()) {
-                if (file is File) {
-                  await file.copyMem(
-                    FilePath.join(destChapter.path, file.name),
-                  );
-                }
-              }
             }
           }
         }
       }
 
       onProgress?.call(i + 1, comics.length);
+    }
+
+    if (includeTranslations) {
+      final selected = translationComicsForExport(comics);
+      final translations = selected.isEmpty
+          ? null
+          : await exportTranslations(comics: selected);
+      if (translations != null) {
+        try {
+          await translations.copyMem(
+            FilePath.join(exportDir.path, 'translations.venera'),
+          );
+        } finally {
+          await translations.deleteIgnoreError();
+        }
+      }
     }
 
     // Create zip. This runs in an isolate and can't report sub-progress, so the
@@ -211,17 +300,23 @@ Future<File> exportVeneraComics(
     // the same output path and clobber each other.
     final time = DateTime.now().microsecondsSinceEpoch;
     final zipPath = FilePath.join(App.cachePath, '$time.venera_comics');
+    archiveFile = File(zipPath);
     final exportDirPath = exportDir.path;
     await Isolate.run(() {
       final zipFile = ZipFile.open(zipPath);
-      _addDirectoryToZip(zipFile, exportDirPath, exportDirPath);
-      zipFile.close();
+      try {
+        _addDirectoryToZip(zipFile, exportDirPath, exportDirPath);
+      } finally {
+        zipFile.close();
+      }
     });
 
-    return File(zipPath);
+    completed = true;
+    return archiveFile;
   } finally {
+    if (!completed) await archiveFile?.deleteIgnoreError();
     // Always clean the staging tree, even if building/zipping threw.
-    exportDir.deleteIgnoreError(recursive: true);
+    await exportDir.deleteIgnoreError(recursive: true);
   }
 }
 
@@ -239,46 +334,82 @@ void _addDirectoryToZip(ZipFile zipFile, String dirPath, String basePath) {
 
 /// Reads manifest from a .venera_comics file without full extraction.
 Future<VeneraComicsManifest> readVeneraComicsManifest(File file) async {
-  final tempDir = Directory(
-    FilePath.join(
-      App.cachePath,
-      'venera_comics_preview_${DateTime.now().microsecondsSinceEpoch}',
-    ),
-  );
-  if (tempDir.existsSync()) {
-    tempDir.deleteSync(recursive: true);
-  }
-  tempDir.createSync(recursive: true);
+  final path = file.path;
+  return Isolate.run(() {
+    final zip = ZipFile.openRead(path);
+    try {
+      final bytes = zip.getEntryByName('manifest.json').read();
+      return VeneraComicsManifest.fromJson(jsonDecode(utf8.decode(bytes)));
+    } finally {
+      zip.close();
+    }
+  });
+}
 
+Future<void> _extractEntries((String, SendPort) arguments) async {
+  final (source, output) = arguments;
+  final requests = ReceivePort();
+  ZipFile? zip;
   try {
-    final tempDirPath = tempDir.path;
-    final filePath = file.path;
-    await Isolate.run(() {
-      extractZip(filePath, tempDirPath);
-    });
-
-    final manifestFile = File(FilePath.join(tempDirPath, 'manifest.json'));
-    final json = jsonDecode(manifestFile.readAsStringSync());
-    return VeneraComicsManifest.fromJson(json as Map<String, dynamic>);
+    zip = ZipFile.openRead(source);
+    final entries = <String, ZipEntry>{};
+    final total = zip.entriesCount;
+    for (var index = 0; index < total; index++) {
+      final entry = zip.getEntryByIndex(index);
+      if (entry.name.isEmpty || (entry.isDir && entry.name == './')) continue;
+      final name = _archiveRelative(entry.name);
+      if (!entry.isDir) entries[name] = entry;
+    }
+    output.send((requests.sendPort, entries.keys.toSet()));
+    await for (final request in requests) {
+      if (request == null) break;
+      final (name, destination) = request as (String, String);
+      final entry = entries[name];
+      if (entry == null) throw const FormatException('Missing archive entry');
+      entry.writeToFile(destination);
+      output.send(true);
+    }
+  } catch (error, stack) {
+    output.send((error, stack));
   } finally {
-    tempDir.deleteIgnoreError(recursive: true);
+    requests.close();
+    zip?.close();
   }
 }
 
-/// Moves [src] to [destPath], falling back to copy when the move fails.
-///
-/// Importing extracts files into a temporary directory and then transfers them
-/// into the local library. Using rename (move) instead of copy+delete keeps the
-/// operation atomic on the same volume and avoids the high-volume
-/// create/modify/delete file pattern that antivirus heuristics (e.g. 360) flag
-/// as ransomware. When the move fails — most commonly because the cache and
-/// data directories live on different volumes — we fall back to the original
-/// copy behavior so the import still succeeds.
-void _moveOrCopyFile(File src, String destPath) {
+Future<void> _installPage(File source, String path) async {
+  final target = File(path);
+  if (path.startsWith('android://')) {
+    final replacing = await target.exists();
+    if (!replacing) {
+      await copyFileStreaming(source, target);
+    } else {
+      final previous = File(FilePath.join(p.dirname(path), '.${source.parent.name}.previous'));
+      await copyFileStreaming(target, previous);
+      try {
+        await copyFileStreaming(source, target);
+      } catch (_) {
+        await copyFileStreaming(previous, File(path));
+        await previous.deleteIgnoreError();
+        rethrow;
+      }
+      await previous.deleteIgnoreError();
+    }
+    await source.delete();
+    return;
+  }
+  await target.parent.create(recursive: true);
   try {
-    src.renameSync(destPath);
-  } catch (_) {
-    src.copySync(destPath);
+    await source.rename(path);
+  } on FileSystemException {
+    final temp = File('$path.${source.parent.name}.tmp');
+    try {
+      await source.copy(temp.path);
+      await temp.rename(path);
+      await source.delete();
+    } finally {
+      await temp.deleteIgnoreError();
+    }
   }
 }
 
@@ -286,112 +417,181 @@ void _moveOrCopyFile(File src, String destPath) {
 /// Returns the number of successfully imported comics.
 Future<int> importVeneraComics(
   File file, {
+  bool importTranslations = true,
+  bool importCustomCovers = true,
   void Function(int current, int total)? onProgress,
+  void Function(int done, int total, String title)? onFileProgress,
+  void Function()? onTranslations,
 }) async {
-  // Unique staging dir per call. importVeneraComics has two independent,
-  // non-serialized callers — UI file import and WebDAV image-pack download
-  // (data_sync.dart) — so a fixed shared dir let one wipe the other mid-import.
-  final importDir = Directory(
-    FilePath.join(
-      App.cachePath,
-      'venera_comics_import_${DateTime.now().microsecondsSinceEpoch}',
-    ),
-  );
-  if (importDir.existsSync()) {
-    importDir.deleteSync(recursive: true);
+  final importDir = await Directory(App.cachePath).createTemp('venera_comics_import_');
+  final events = ReceivePort();
+  final replies = StreamIterator<dynamic>(events);
+  SendPort? requests;
+  Future<dynamic> receive() async {
+    if (!await replies.moveNext() || replies.current == null) {
+      throw const FormatException('Unexpected end of comic archive');
+    }
+    final reply = replies.current;
+    if (reply case (Object error, StackTrace stack)) {
+      Error.throwWithStackTrace(error, stack);
+    }
+    return reply;
   }
-  importDir.createSync(recursive: true);
+
   try {
-    final importDirPath = importDir.path;
-    final filePath = file.path;
-    await Isolate.run(() {
-      extractZip(filePath, importDirPath);
-    });
-
-    final manifestFile = File(FilePath.join(importDirPath, 'manifest.json'));
-    final json = jsonDecode(manifestFile.readAsStringSync());
-    final manifest = VeneraComicsManifest.fromJson(
-      json as Map<String, dynamic>,
+    if (file is AndroidFile) {
+      final local = importDir.joinFile('source');
+      await copyFileStreaming(file, local);
+      file = local;
+    }
+    await Isolate.spawn(
+      _extractEntries,
+      (file.path, events.sendPort),
+      onExit: events.sendPort,
     );
+    final (port, names) = await receive() as (SendPort, Set<String>);
+    requests = port;
+    Future<void> extract(String name, String destination) async {
+      port.send((name, destination));
+      await receive();
+    }
 
+    final staged = importDir.joinFile('entry');
+    Future<Map<String, dynamic>> readJson(String name) async {
+      await extract(name, staged.path);
+      return jsonDecode(await staged.readAsString()) as Map<String, dynamic>;
+    }
+
+    final manifest = VeneraComicsManifest.fromJson(await readJson('manifest.json'));
+    final filesByComic = <String, List<String>>{
+      for (final entry in manifest.comics)
+        'comics/${_archiveRelative('${entry.id}_${entry.comicType}')}': [],
+    };
+    for (final name in names) {
+      if (!name.startsWith('comics/')) continue;
+      final parent = p.posix.dirname(name);
+      final root = filesByComic.containsKey(parent) ? parent : p.posix.dirname(parent);
+      filesByComic[root]?.add(name.substring(root.length + 1));
+    }
     var imported = 0;
     final total = manifest.comics.length;
 
     for (var i = 0; i < total; i++) {
       final entry = manifest.comics[i];
-      final comicDirName = '${entry.id}_${entry.comicType}';
-      final comicDir = Directory(
-        FilePath.join(importDirPath, 'comics', comicDirName),
+      final comicDirName = _archiveRelative('${entry.id}_${entry.comicType}');
+      final root = 'comics/$comicDirName';
+      final meta = await readJson('$root/meta.json');
+      if (meta['id'] != entry.id || meta['comicType'] != entry.comicType) {
+        throw const FormatException('Comic archive metadata does not match');
+      }
+      final ref = meta['customCover'];
+      final sourceKey = meta['coverSourceKey'];
+      final hasCustomCover = importCustomCovers && ref is String && sourceKey is String &&
+          ComicCoverStore.sourceType(sourceKey).value == entry.comicType;
+      final storedCover = meta['cover'] as String?;
+      final coverName = storedCover ?? 'cover.jpg';
+      final cover = _archiveRelative(coverName);
+      final hasCover = names.contains('$root/$cover');
+      final existing = LocalManager().find(
+        entry.id,
+        ComicType(entry.comicType),
       );
-      if (!comicDir.existsSync()) continue;
-
-      final metaFile = File(FilePath.join(comicDir.path, 'meta.json'));
-      if (!metaFile.existsSync()) continue;
-
-      final meta =
-          jsonDecode(metaFile.readAsStringSync()) as Map<String, dynamic>;
+      final destDir = Directory(
+        existing?.baseDir ?? _archivePath(LocalManager().path, comicDirName),
+      );
+      final importedDirectories = <String, String>{};
 
       final comic = LocalComic(
         id: meta['id'] as String,
         title: meta['title'] as String,
         subtitle: (meta['subtitle'] as String?) ?? '',
         tags: List<String>.from(meta['tags'] ?? []),
-        directory: comicDirName,
+        directory: existing?.directory ?? comicDirName,
         chapters: ComicChapters.fromJsonOrNull(meta['chapters']),
-        cover: (meta['cover'] as String?) ?? 'cover.jpg',
+        cover: hasCover ? coverName : existing?.cover ?? coverName,
+        description:
+            meta['description'] as String? ?? existing?.description ?? '',
         comicType: ComicType(meta['comicType'] as int),
         downloadedChapters: List<String>.from(meta['downloadedChapters'] ?? []),
         createdAt: DateTime.fromMillisecondsSinceEpoch(
           (meta['createdAt'] as int?) ?? 0,
         ),
+        chapterDirectories: importedDirectories,
       );
 
-      await LocalManager().add(comic);
-
-      // Copy files to local comics directory
-      final destDir = Directory(
-        FilePath.join(LocalManager().path, comicDirName),
-      );
-      if (!destDir.existsSync()) {
-        destDir.createSync(recursive: true);
+      if (hasCustomCover && ComicCoverStore.nameOf(ref) != null) {
+        final target = ComicCoverStore.fileFor(ref)!;
+        await ComicCoverStore.installFile(target, (path) =>
+            extract('${ComicCollectionStore.coverDirName}/${target.name}', path));
       }
-
-      // Move cover file (falls back to copy across volumes)
-      final coverName = (meta['cover'] as String?) ?? 'cover.jpg';
-      final srcCover = File(FilePath.join(comicDir.path, coverName));
-      if (srcCover.existsSync()) {
-        _moveOrCopyFile(srcCover, FilePath.join(destDir.path, coverName));
-      }
-
-      // Move chapter directories if hasImages
+      if (!await destDir.exists()) await destDir.create(recursive: true);
+      final files = <String>{if (hasCover) cover};
       if (entry.hasImages) {
-        for (final entity in comicDir.listSync()) {
-          if (entity is Directory) {
-            final dirName = entity.name;
-            if (dirName == 'meta.json') continue;
-            final destChapter = Directory(FilePath.join(destDir.path, dirName));
-            if (!destChapter.existsSync()) {
-              destChapter.createSync();
-            }
-            for (final file in entity.listSync()) {
-              if (file is File) {
-                _moveOrCopyFile(
-                  file,
-                  FilePath.join(destChapter.path, file.name),
-                );
-              }
+        final pageDirectories = <String>{};
+        for (final relative in filesByComic[root]!) {
+          final name = p.posix.basename(relative);
+          final directory = p.posix.dirname(relative);
+          final image = FileType.fromExtension(p.posix.extension(name).toLowerCase())
+              .mime.startsWith('image/');
+          if (!image || (directory == '.' && comic.hasChapters)) continue;
+          files.add(relative);
+          if (!name.startsWith('cover.')) {
+            if (directory == '.') {
+              importedDirectories[''] = '';
+            } else {
+              pageDirectories.add(directory);
             }
           }
         }
+        for (final chapter in comic.downloadedChapters) {
+          final directory = LocalManager.getChapterDirectoryName(chapter);
+          if (pageDirectories.contains(directory)) importedDirectories[chapter] = directory;
+        }
       }
+      var done = 0;
+      final created = <String>{};
+      onFileProgress?.call(done, files.length, comic.title);
+      for (final relative in files) {
+        if (destDir.path.startsWith('android://')) {
+          var parent = destDir.path;
+          for (final part in p.posix.split(relative)..removeLast()) {
+            parent = FilePath.join(parent, part);
+            if (!created.add(parent)) continue;
+            final directory = Directory(parent);
+            if (!await directory.exists()) await directory.create();
+          }
+        }
+        await extract('$root/$relative', staged.path);
+        await _installPage(staged, _archivePath(destDir.path, relative));
+        done++;
+        onFileProgress?.call(done, files.length, comic.title);
+      }
+      await LocalManager().add(comic);
 
+      if (hasCustomCover &&
+          (ComicCoverStore.nameOf(ref) != null ||
+              (ComicCollectionStore.isCollectionSourceKey(sourceKey) &&
+                  ComicCollectionStore.find(entry.id)?.sourceKey == sourceKey))) {
+        await ComicCoverStore.setReference(sourceKey, entry.id, ref);
+      }
       imported++;
       onProgress?.call(i + 1, total);
     }
 
+    if (importTranslations && names.contains('translations.venera')) {
+      onTranslations?.call();
+      final translations = importDir.joinFile('translations.venera');
+      await extract('translations.venera', translations.path);
+      await importAppData(translations, requireTranslationsOnly: true);
+    }
     return imported;
   } finally {
-    // Always clean the staging tree, even if extraction/import threw partway.
-    importDir.deleteIgnoreError(recursive: true);
+    if (requests != null) {
+      requests.send(null);
+      if (replies.current != null) await replies.moveNext();
+    }
+    await replies.cancel();
+    events.close();
+    await importDir.deleteIgnoreError(recursive: true);
   }
 }

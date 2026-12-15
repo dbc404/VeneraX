@@ -1,10 +1,10 @@
 import 'package:venera/foundation/app.dart';
-import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_collection_store.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/domain_database.dart';
 import 'package:venera/foundation/favorites.dart';
+import 'package:venera/foundation/follow_update_scope.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/foundation/log.dart';
@@ -167,6 +167,15 @@ class ComicStateRepository {
       sourceComicId,
       identity.type,
     );
+    if (localComic == null && identity.type == ComicType.local) {
+      // A local id from another device (synced history) stands for this
+      // device's copy of the same comic (issue #348).
+      final copy = _findSyncedLocalCopy(
+        sourceComicId,
+        history?.title ?? favorite?.title ?? '',
+      );
+      if (copy != null) return load(sourceKey, copy.id);
+    }
 
     return ComicState(
       identity: identity,
@@ -183,6 +192,23 @@ class ComicStateRepository {
       localFavoriteFolders: favoriteFolders,
       isDownloaded: localComic != null,
     );
+  }
+
+  /// Resolves just the author for library sorting, skipping unrelated tile data.
+  String? localDisplayAuthor(LocalComic comic) {
+    final identity = identityFor(comic.sourceKey, comic.id);
+    final domain = _findDomainBaseInfo(identity);
+    final author =
+        _ComicMetadata.clean(domain?.author) ??
+        _ComicMetadata.fromLocalComic(comic).author;
+    if (author != null) return author;
+    final folders = _findFavoriteFolders(comic.id, identity.type);
+    final favorite = _findFavoriteItem(folders, comic.id, identity.type);
+    final favoriteAuthor = favorite == null
+        ? null
+        : _ComicMetadata.fromFavorite(favorite).author;
+    return favoriteAuthor ??
+        _ComicMetadata.clean(_findHistory(comic.id, identity.type)?.subtitle);
   }
 
   ComicDisplayInfo displayInfoFor(Comic comic, {String? badge}) {
@@ -244,6 +270,8 @@ class ComicStateRepository {
       // (issue #135), so it must not override the local title/cover.
       title:
           _pick([
+            // A refreshed source title can be newer than the linked work.
+            if (!identity.isLocal) comic.title,
             localComic?.title,
             domain?.title,
             updateInfo?.title,
@@ -265,7 +293,7 @@ class ComicStateRepository {
       sourceName: badge ?? _sourceNameFor(comic.sourceKey),
       author: _pick([
         domain?.author,
-        localMeta?.author,
+        if (comic is LocalComic) currentMeta.author else localMeta?.author,
         favoriteMeta?.author,
         currentMeta.author,
         history?.subtitle,
@@ -295,6 +323,18 @@ class ComicStateRepository {
   /// status string should use this instead.
   String? quickStatusFor(Comic comic) =>
       _ComicMetadata.statusFromTags(comic.tags);
+
+  /// Cheap, tags-only page count, same contract as [quickStatusFor]: reads only
+  /// what the list item already carries, so a grid of tiles doesn't pay
+  /// [displayInfoFor]'s per-comic database lookups. Prefers [Comic.maxPage] and
+  /// falls back to a `pages:` style tag.
+  String? quickPageCountFor(Comic comic) {
+    final maxPage = comic.maxPage;
+    if (maxPage != null && maxPage > 0) {
+      return maxPage.toString();
+    }
+    return _ComicMetadata.pageCountFromTags(comic.tags);
+  }
 
   List<DomainComicSourceLink> relatedSourcesFor(Comic comic) {
     if (!_domainReady) {
@@ -384,24 +424,50 @@ class ComicStateRepository {
     if (!_domainReady) {
       return identity.comicId;
     }
-    final metadata = _ComicMetadata.fromComic(comic);
     return _safeMirror(
       fallbackComicId: identity.comicId,
-      write: () => _db.ensureComicSource(
-        platform: identity.platform,
-        sourceComicId: comic.id,
-        title: comic.title,
-        subtitle: comic.subtitle ?? '',
-        description: comic.description,
-        author: metadata.author,
-        status: metadata.status,
-        updateTime: metadata.updateTime,
-        language: comic.language,
-        coverUri: comic.cover,
-        tags: comic.tags,
-        pageCount: comic.maxPage,
-      ),
+      write: () => _writeComicBase(identity, comic),
       afterBaseWrite: (comicId) => _mirrorCommonState(identity, comicId),
+    );
+  }
+
+  /// Caches the comics of a loaded list page: one transaction for the page,
+  /// and no favorite-folder lookups, so a browsing pass stays cheap on the
+  /// UI isolate.
+  void mirrorBrowsedComics(Iterable<Comic> comics) {
+    if (!_domainReady) {
+      return;
+    }
+    try {
+      _db.runInTransaction(() {
+        for (final comic in comics) {
+          try {
+            _writeComicBase(identityFor(comic.sourceKey, comic.id), comic);
+          } catch (error, stackTrace) {
+            Log.warning('Domain mirror failed', '$error\n$stackTrace');
+          }
+        }
+      });
+    } catch (error, stackTrace) {
+      Log.warning('Domain mirror failed', '$error\n$stackTrace');
+    }
+  }
+
+  String _writeComicBase(ComicIdentity identity, Comic comic) {
+    final metadata = _ComicMetadata.fromComic(comic);
+    return _db.ensureComicSource(
+      platform: identity.platform,
+      sourceComicId: comic.id,
+      title: comic.title,
+      subtitle: comic.subtitle ?? '',
+      description: comic.description,
+      author: metadata.author,
+      status: metadata.status,
+      updateTime: metadata.updateTime,
+      language: comic.language,
+      coverUri: comic.cover,
+      tags: comic.tags,
+      pageCount: comic.maxPage,
     );
   }
 
@@ -435,8 +501,30 @@ class ComicStateRepository {
     );
   }
 
-  /// Purges the domain mirror of a deleted local comic. Local ids are reused,
-  /// so leaving the mirror behind would let the next comic with the same id
+  /// Updates existing records for the requested source ID after a live fetch.
+  Future<void> updateStoredSourceMetadata(
+    String id,
+    ComicType type,
+    ComicDetails details, {
+    bool includeHistoryCoverAndSubtitle = false,
+  }) async {
+    if (type == ComicType.local) return;
+    final title = details.title.trim().isEmpty ? null : details.title;
+    if (title != null) {
+      _local.updateDownloadedTitle(id, type, title);
+      _favorites.updateTitle(id, type, title);
+    }
+    await _history.updateSourceMetadata(
+      id,
+      type,
+      title: title,
+      subtitle: includeHistoryCoverAndSubtitle ? details.subTitle ?? '' : null,
+      cover: includeHistoryCoverAndSubtitle ? details.cover : null,
+    );
+  }
+
+  /// Purges the domain mirror of a deleted local comic. Older versions reused
+  /// local ids, so a mirror left behind let the next comic with the same id
   /// inherit the old comic's work link (title/cover) — issue #135.
   void removeLocalComicMirror(String sourceComicId) {
     if (!_domainReady) {
@@ -478,6 +566,9 @@ class ComicStateRepository {
           tags: comic.tags,
           pageCount: metadata.pageCount,
           timestamp: comic.createdAt.millisecondsSinceEpoch,
+          // A local comic's own files are the whole truth about it; a
+          // downloaded comic also carries richer data from its source page.
+          replaceMetadata: identity.isLocal,
         );
         _db.markLocalLibraryItem(
           comicId: comicId,
@@ -516,13 +607,6 @@ class ComicStateRepository {
   }
 
   void _mirrorCommonState(ComicIdentity identity, String comicId) {
-    final history = _findHistory(identity.sourceComicId, identity.type);
-    if (history != null) {
-      _db.markRead(
-        comicId: comicId,
-        occurredAt: history.time.millisecondsSinceEpoch,
-      );
-    }
     for (final folder in _findFavoriteFolders(
       identity.sourceComicId,
       identity.type,
@@ -551,6 +635,17 @@ class ComicStateRepository {
     }
     try {
       return _local.find(sourceComicId, type);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  LocalComic? _findSyncedLocalCopy(String sourceComicId, String title) {
+    if (_localManager == null && !App.isInitialized) {
+      return null;
+    }
+    try {
+      return _local.findSyncedCopy(sourceComicId, title);
     } catch (_) {
       return null;
     }
@@ -586,13 +681,15 @@ class ComicStateRepository {
     String sourceComicId,
     ComicType type,
   ) {
-    final folder = appdata.settings['followUpdatesFolder'];
-    if (folder is! String ||
-        (_favoritesManager == null && !App.isInitialized)) {
+    if (_favoritesManager == null && !App.isInitialized) {
       return null;
     }
     try {
-      return _favorites.getComicWithUpdatesInfo(folder, sourceComicId, type);
+      return _favorites.getComicWithUpdatesInfoIn(
+        FollowUpdateScope.folders(),
+        sourceComicId,
+        type,
+      );
     } catch (_) {
       return null;
     }
@@ -654,7 +751,8 @@ class ComicStateRepository {
   }
 
   String? _chapterTitleAt(ComicChapters chapters, History history) {
-    return chapters.titleAt(history.ep, group: history.group);
+    final chapter = history.resolveChapter(chapters);
+    return chapter == null ? null : chapters.titleAt(chapter);
   }
 
   String? _latestChapterTitleFallbackFor(Comic comic) {
@@ -869,6 +967,16 @@ class _ComicMetadata {
         _first(tags.map(clean).whereType<String>().where(_looksLikeStatus));
   }
 
+  /// Page count a source reported as a `pages:` style tag rather than through
+  /// [Comic.maxPage]. Kept as the source's own string: it may carry a suffix
+  /// the app has no business reformatting.
+  static String? pageCountFromTags(List<String>? tags) {
+    if (tags == null) {
+      return null;
+    }
+    return _first(namespaceValues(tags, _pagesNamespaces));
+  }
+
   static List<String> namespaceValues(
     List<String> tags,
     Set<String> namespaces,
@@ -1003,16 +1111,15 @@ class _ComicMetadata {
 
   static const _pagesNamespaces = {'page', 'pages', '頁數', '页数'};
 
+  // Keep in sync with ComicDescription._metadataNamespaces, including the
+  // absence of 'language' (issue #288).
   static const _metadataNamespaces = {
     ..._authorNamespaces,
     ..._statusNamespaces,
     ..._updateNamespaces,
     ..._pagesNamespaces,
-    'language',
     'source',
     'uploader',
-    '語言',
-    '语言',
     '來源',
     '来源',
     '上傳者',

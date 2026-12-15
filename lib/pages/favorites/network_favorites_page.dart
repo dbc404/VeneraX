@@ -6,61 +6,74 @@ Future<bool> _deleteComic(
   String sourceKey,
   String? favId,
 ) async {
-  var source = ComicSource.find(sourceKey);
-  if (source == null) {
-    return false;
-  }
-
-  var result = false;
-
-  await showDialog(
-    context: App.rootContext,
-    builder: (context) {
-      bool loading = false;
-      return StatefulBuilder(
-        builder: (context, setState) {
-          return ContentDialog(
-            title: "Remove".tl,
-            content: Text(
-              "Remove comic from favorite?".tl,
-            ).paddingHorizontal(16),
-            actions: [
-              Button.filled(
-                isLoading: loading,
-                color: context.colorScheme.error,
-                onPressed: () async {
-                  setState(() {
-                    loading = true;
-                  });
-                  var res = await source.favoriteData!.addOrDelFavorite!(
-                    cid,
-                    fid ?? '',
-                    false,
-                    favId,
-                  );
-                  if (res.success) {
-                    // Invalidate network cache so next loads fetch fresh data
-                    NetworkCacheManager().clear();
-                    context.showMessage(message: "Deleted".tl);
-                    result = true;
-                    context.pop();
-                  } else {
-                    setState(() {
-                      loading = false;
-                    });
-                    context.showMessage(message: res.errorMessage!);
-                  }
-                },
-                child: Text("Confirm".tl),
-              ),
-            ],
-          );
-        },
-      );
+  final remove = ComicSource.find(sourceKey)?.favoriteData?.addOrDelFavorite;
+  if (remove == null) return false;
+  return _confirmNetworkDeletion(
+    App.rootContext,
+    title: 'Remove'.tl,
+    message: 'Remove comic from favorite?'.tl,
+    remove: () async {
+      final result = await remove(cid, fid ?? '', false, favId);
+      if (result.success) NetworkCacheManager().clear();
+      return result;
     },
   );
+}
 
-  return result;
+Future<bool> _confirmNetworkDeletion(
+  BuildContext context, {
+  required String title,
+  required String message,
+  required Future<Res<bool>> Function() remove,
+}) async {
+  var loading = false;
+  final deleted = await showDialog<bool>(
+    context: context,
+    builder: (_) => StatefulBuilder(
+      builder: (context, setState) => PopScope<bool>(
+        canPop: !loading,
+        child: ContentDialog(
+          title: title,
+          compact: true,
+          tone: DialogTone.danger,
+          dismissible: !loading,
+          content: Text(message).paddingHorizontal(16),
+          actions: [
+            OutlinedButton(
+              onPressed: loading ? null : context.pop,
+              child: Text('Cancel'.tl),
+            ),
+            Button.filled(
+              isLoading: loading,
+              onPressed: () async {
+                if (loading || ModalRoute.of(context)?.isCurrent != true) {
+                  return;
+                }
+                setState(() => loading = true);
+                String? error;
+                try {
+                  error = (await remove()).errorMessage;
+                } catch (exception, stack) {
+                  Log.error('Network Favorites', exception, stack);
+                  error = exception.toString();
+                }
+                if (!context.mounted) return;
+                if (error != null) {
+                  setState(() => loading = false);
+                  context.showMessage(message: error);
+                  return;
+                }
+                context.showMessage(message: 'Deleted'.tl);
+                ContentDialog.close(context, true);
+              },
+              child: Text('Confirm'.tl),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+  return deleted ?? false;
 }
 
 class NetworkFavoritePage extends StatelessWidget {
@@ -91,7 +104,7 @@ class _NormalFavoritePageState extends State<_NormalFavoritePage> {
   void showFolders() {
     context
         .findAncestorStateOfType<_FavoritesPageState>()!
-        .showFolderSelector();
+        .showFolders(context);
   }
 
   @override
@@ -103,18 +116,11 @@ class _NormalFavoritePageState extends State<_NormalFavoritePage> {
         style: context.width < changePoint
             ? AppbarStyle.shadow
             : AppbarStyle.blur,
-        leading: Tooltip(
-          message: "Folders".tl,
-          child: context.width <= _kTwoPanelChangeWidth
-              ? IconButton(
-                  icon: const Icon(Icons.menu),
-                  color: context.colorScheme.primary,
-                  onPressed: showFolders,
-                )
-              : null,
-        ),
+        leading: context
+            .findAncestorStateOfType<_FavoritesPageState>()!
+            .folderButton(context),
         title: GestureDetector(
-          onTap: context.width < _kTwoPanelChangeWidth ? showFolders : null,
+          onTap: _FavoritesLayout.isDocked(context) ? null : showFolders,
           child: Text(widget.data.title),
         ),
         actions: [
@@ -143,20 +149,11 @@ class _NormalFavoritePageState extends State<_NormalFavoritePage> {
         ],
       ),
       errorLeading: Appbar(
-        leading: Tooltip(
-          message: "Folders".tl,
-          child: context.width <= _kTwoPanelChangeWidth
-              ? IconButton(
-                  icon: const Icon(Icons.menu),
-                  color: context.colorScheme.primary,
-                  onPressed: context
-                      .findAncestorStateOfType<_FavoritesPageState>()!
-                      .showFolderSelector,
-                )
-              : null,
-        ),
+        leading: context
+            .findAncestorStateOfType<_FavoritesPageState>()!
+            .folderButton(context),
         title: GestureDetector(
-          onTap: context.width < _kTwoPanelChangeWidth ? showFolders : null,
+          onTap: _FavoritesLayout.isDocked(context) ? null : showFolders,
           child: Text(widget.data.title),
         ),
       ),
@@ -169,6 +166,8 @@ class _NormalFavoritePageState extends State<_NormalFavoritePage> {
       menuBuilder: (comic) {
         return [
           MenuEntry(
+            action: MenuAction.remove,
+            destructive: true,
             icon: Icons.delete_outline,
             text: "Remove".tl,
             onClick: () async {
@@ -210,7 +209,7 @@ class _MultiFolderFavoritesPageState extends State<_MultiFolderFavoritesPage> {
   void showFolders() {
     context
         .findAncestorStateOfType<_FavoritesPageState>()!
-        .showFolderSelector();
+        .showFolders(context);
   }
 
   void loadPage() async {
@@ -239,35 +238,21 @@ class _MultiFolderFavoritesPageState extends State<_MultiFolderFavoritesPage> {
       style: context.width < changePoint
           ? AppbarStyle.shadow
           : AppbarStyle.blur,
-      leading: Tooltip(
-        message: "Folders".tl,
-        child: context.width <= _kTwoPanelChangeWidth
-            ? IconButton(
-                icon: const Icon(Icons.menu),
-                color: context.colorScheme.primary,
-                onPressed: showFolders,
-              )
-            : null,
-      ),
+      leading: context
+            .findAncestorStateOfType<_FavoritesPageState>()!
+            .folderButton(context),
       title: GestureDetector(
-        onTap: context.width < _kTwoPanelChangeWidth ? showFolders : null,
+        onTap: _FavoritesLayout.isDocked(context) ? null : showFolders,
         child: Text(widget.data.title),
       ),
     );
 
     var appBar = Appbar(
-      leading: Tooltip(
-        message: "Folders".tl,
-        child: context.width <= _kTwoPanelChangeWidth
-            ? IconButton(
-                icon: const Icon(Icons.menu),
-                color: context.colorScheme.primary,
-                onPressed: showFolders,
-              )
-            : null,
-      ),
+      leading: context
+            .findAncestorStateOfType<_FavoritesPageState>()!
+            .folderButton(context),
       title: GestureDetector(
-        onTap: context.width < _kTwoPanelChangeWidth ? showFolders : null,
+        onTap: _FavoritesLayout.isDocked(context) ? null : showFolders,
         child: Text(widget.data.title),
       ),
     );
@@ -442,44 +427,14 @@ class _FolderTile extends StatelessWidget {
     );
   }
 
-  void onDeleteFolder(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (context) {
-        bool loading = false;
-        return StatefulBuilder(
-          builder: (context, setState) {
-            return ContentDialog(
-              title: "Delete".tl,
-              content: Text("Delete folder?".tl).paddingHorizontal(16),
-              actions: [
-                Button.filled(
-                  isLoading: loading,
-                  color: context.colorScheme.error,
-                  onPressed: () async {
-                    setState(() {
-                      loading = true;
-                    });
-                    var res = await deleteFolder!();
-                    if (res.success) {
-                      context.showMessage(message: "Deleted".tl);
-                      context.pop();
-                      updateState?.call();
-                    } else {
-                      setState(() {
-                        loading = false;
-                      });
-                      context.showMessage(message: res.errorMessage!);
-                    }
-                  },
-                  child: Text("Confirm".tl),
-                ),
-              ],
-            );
-          },
-        );
-      },
+  Future<void> onDeleteFolder(BuildContext context) async {
+    final deleted = await _confirmNetworkDeletion(
+      context,
+      title: 'Delete'.tl,
+      message: 'Delete folder?'.tl,
+      remove: deleteFolder!,
     );
+    if (deleted && context.mounted) updateState?.call();
   }
 }
 
@@ -593,6 +548,8 @@ class _FavoriteFolder extends StatelessWidget {
       menuBuilder: (comic) {
         return [
           MenuEntry(
+            action: MenuAction.remove,
+            destructive: true,
             icon: Icons.delete_outline,
             text: "Remove".tl,
             onClick: () async {

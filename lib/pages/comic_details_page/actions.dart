@@ -8,6 +8,9 @@ abstract mixin class _ComicPageActions {
   /// a plain [update] would rebuild from the stale data still in hand.
   void reloadDetails();
 
+  Future<void> _showRelatedSourcesManager();
+  void _showBlockingMatches();
+
   ComicDetails get comic;
 
   ComicSource? get comicSource => ComicSource.find(comic.sourceKey);
@@ -23,6 +26,18 @@ abstract mixin class _ComicPageActions {
   /// A comic with chapters shows [ComicDetails.chapters] == null until this
   /// completes, so pre-translate must wait rather than treat it as chapter-less.
   bool get isDetailsLoading;
+
+  bool get hasReadableDetails;
+
+  bool get mounted;
+
+  BuildContext get context;
+
+  Future<bool> ensureDetailsForReading({bool refresh = false});
+
+  void revealChapters();
+
+  bool isOpeningReader = false;
 
   /// Whether this comic's chapter list is currently rendered with same-title
   /// repeats collapsed. Display-only: every consumer (reader, download,
@@ -173,7 +188,7 @@ abstract mixin class _ComicPageActions {
         content:
             "AI translation needs the offline recognition models on this device. Download them now?"
                 .tl,
-        confirmText: "Go to download".tl,
+        confirmText: "Model management".tl,
         onConfirm: () =>
             context.to(() => TranslationModelsPage(sourceLang: lang)),
       );
@@ -183,9 +198,7 @@ abstract mixin class _ComicPageActions {
       showConfirmDialog(
         context: context,
         title: "LLM provider not configured".tl,
-        content:
-            "AI translation needs a translation service. Add one now? A no-key option is available."
-                .tl,
+        content: "AI translation needs a translation service. Add one now?".tl,
         confirmText: "Go to settings".tl,
         onConfirm: () => context.to(() => const LlmProvidersPage()),
       );
@@ -196,7 +209,7 @@ abstract mixin class _ComicPageActions {
 
   /// Queues selected chapters for background pre-translation so their pages are
   /// rendered and cached before the user opens the reader (no in-reader wait).
-  void preTranslate() {
+  void preTranslate({bool retranslate = false}) {
     if (!ImageTranslationService.isEnabledForComic(comic.id, comic.sourceKey)) {
       App.rootContext.showMessage(
         message: "Enable AI translation in the reader for this comic first".tl,
@@ -247,8 +260,9 @@ abstract mixin class _ComicPageActions {
       }
     }
 
-    void startJob(List<int> selected) {
-      if (selected.isEmpty) return;
+    final config = TranslationConfig.of(comic.id, comic.sourceKey);
+    PreTranslationTask? startJob(List<int> selected, {bool replace = false}) {
+      if (selected.isEmpty) return null;
       var picked = [
         for (var i in selected)
           PreTranslationChapter(eid: entries[i].$1, title: entries[i].$2),
@@ -257,6 +271,8 @@ abstract mixin class _ComicPageActions {
         cid: comic.id,
         sourceKey: comic.sourceKey,
         comicType: comic.comicType,
+        config: config,
+        reuseOtherScope: !retranslate && !replace,
         title: comic.title,
         cover: comic.cover,
         chapters: picked,
@@ -266,6 +282,7 @@ abstract mixin class _ComicPageActions {
             ? "A pre-translation task is already running".tl
             : "Pre-translation started".tl,
       );
+      return task;
     }
 
     // A chapter-less comic has no picker to open, but pre-translation still
@@ -278,7 +295,9 @@ abstract mixin class _ComicPageActions {
         content:
             "Pages are translated in the background. If your configured AI endpoint is paid this may cost money; the offline engine is free."
                 .tl,
-        onConfirm: () => startJob([0]),
+        onConfirm: () {
+          startJob([0]);
+        },
       );
       return;
     }
@@ -287,9 +306,11 @@ abstract mixin class _ComicPageActions {
         cid: comic.id,
         sourceKey: comic.sourceKey,
         comicType: comic.comicType,
+        config: config,
         title: comic.title,
         cover: comic.cover,
         entries: entries,
+        author: comic.findAuthor(),
         groups: groups,
         finishSelect: startJob,
       ),
@@ -305,7 +326,7 @@ abstract mixin class _ComicPageActions {
       context: App.rootContext,
       title: "Re-translate this comic?".tl,
       content:
-          "This clears all translations and the learned glossary for this comic, then translates again."
+          "This clears translations for the selected languages and text scope, keeps the glossary, and lets you translate again."
               .tl,
       onConfirm: () async {
         await ImageTranslationService.instance.retranslate(
@@ -324,7 +345,7 @@ abstract mixin class _ComicPageActions {
           comic.id,
           comic.sourceKey,
         )) {
-          preTranslate();
+          preTranslate(retranslate: true);
         }
       },
     );
@@ -338,39 +359,106 @@ abstract mixin class _ComicPageActions {
   ///
   /// [group] the chapter group number, start from 1
   void read([int? ep, int? page, int? group]) {
-    // Heal a stale history row (e.g. a reused local id whose old record kept
-    // the previous comic's title/cover, issue #135) before the reader
-    // persists it again.
-    if (history != null) {
-      history!.title = comic.title;
-      history!.subtitle = comic.subTitle ?? '';
-      history!.cover = comic.cover;
-    }
-    App.rootContext
-        .to(
-          () => Reader(
-            type: comic.comicType,
-            cid: comic.id,
-            name: comic.title,
-            chapters: comic.chapters,
-            initialChapter: ep,
-            initialPage: page,
-            initialChapterGroup: group,
-            history: history ?? History.fromModel(model: comic, ep: 0, page: 0),
-            author: comic.findAuthor() ?? '',
-            tags: comic.plainTags,
+    unawaited(_openReader(ep: ep, page: page, group: group));
+  }
+
+  Future<void> _openReader({
+    int? ep,
+    int? page,
+    int? group,
+    bool resume = false,
+  }) async {
+    if (isOpeningReader) return;
+    isOpeningReader = true;
+    update();
+    try {
+      if (!hasReadableDetails && !await ensureDetailsForReading()) return;
+      if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+      final needsCompleteChapters = resume || ep == null;
+      while (true) {
+        if (needsCompleteChapters && comic.chaptersComplete == false) {
+          if (!await ensureDetailsForReading(refresh: true)) return;
+          if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+          if (comic.chaptersComplete == false) {
+            context.showMessage(message: 'Loading chapters, please wait'.tl);
+            return;
+          }
+        }
+        if (!resume) break;
+        ep =
+            history?.resolveChapter(comic.chapters) ??
+            (history == null && comic.chapters?.ids.isEmpty != true ? 0 : null);
+        if (ep != null) {
+          page = history?.page;
+          group = null;
+          break;
+        }
+        if (isDetailsLoading && await ensureDetailsForReading(refresh: true)) {
+          if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+          continue;
+        }
+        if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+        final retry = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => ContentDialog(
+            title: 'Continue'.tl,
+            content: Text(historyChapterUnavailableMessage.tl),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: Text('Select chapters'.tl),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: Text('Retry'.tl),
+              ),
+            ],
           ),
-        )
-        .then((_) {
-          onReadEnd();
-        });
+        );
+        if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+        if (retry != true) {
+          if (retry == false) revealChapters();
+          return;
+        }
+        if (!await ensureDetailsForReading(refresh: true)) return;
+        if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+      }
+      if (comic.chapters?.ids.isEmpty == true) {
+        context.showMessage(message: historyChapterUnavailableMessage.tl);
+        return;
+      }
+      final details = comic;
+      final progress =
+          history ?? History.fromModel(model: details, ep: 0, page: 0);
+      // Heal a stale history row (e.g. a reused local id whose old record kept
+      // the previous comic's title/cover, issue #135) before the reader
+      // persists it again.
+      progress.title = details.title;
+      progress.subtitle = details.subTitle ?? '';
+      progress.cover = details.cover;
+      await App.rootContext.to(
+        () => Reader(
+          type: details.comicType,
+          cid: details.id,
+          name: details.title,
+          chapters: details.chapters,
+          initialChapter: ep,
+          initialPage: page,
+          initialChapterGroup: group,
+          history: progress,
+          author: details.findAuthor() ?? '',
+          tags: details.plainTags,
+        ),
+      );
+      if (mounted) onReadEnd();
+    } finally {
+      isOpeningReader = false;
+      if (mounted) update();
+    }
   }
 
   void continueRead() {
-    var ep = history?.ep ?? 1;
-    var page = history?.page ?? 1;
-    var group = history?.group;
-    read(ep, page, group);
+    unawaited(_openReader(resume: true));
   }
 
   void onReadEnd();
@@ -544,6 +632,11 @@ abstract mixin class _ComicPageActions {
           details.chapters!.titles.toList(),
           (v) => selected = v,
           downloaded,
+          chapterOrder: ChapterOrderPrefs.orderedIndices(
+            details.chapters!,
+            comic.id,
+            comic.sourceKey,
+          ),
           // Chapters collapsed on the detail page stay out of the picker, and
           // out of "Download All": the indices here are the ones the task
           // downloads, so a hidden row must not slip in through select-all.
@@ -576,12 +669,14 @@ abstract mixin class _ComicPageActions {
       target.jump(context);
       return;
     }
-    context.to(
-      () => SearchResultPage(
-        text: tag,
-        sourceKey: source?.key ?? comic.sourceKey,
-      ),
-    );
+    // Collections and online libraries are native sources without a search
+    // implementation, so searching "within" them is meaningless. Send the tag to
+    // the aggregated search instead, which only queries sources that can search.
+    if (source?.searchPageData == null) {
+      context.to(() => AggregatedSearchPage(keyword: tag));
+      return;
+    }
+    context.to(() => SearchResultPage(text: tag, sourceKey: source!.key));
   }
 
   void showMoreActions() {
@@ -591,6 +686,28 @@ abstract mixin class _ComicPageActions {
       comic.sourceKey,
     );
     showMenuX(context, Offset(context.width - 16, context.padding.top), [
+      MenuEntry(
+        icon: Icons.image_outlined,
+        text: 'Change cover'.tl,
+        onClick: () async {
+          try {
+            final selected = await selectFile(ext: ComicCoverStore.imageExtensions);
+            if (selected != null) {
+              await ComicCoverStore.setFile(comic.sourceKey, comic.id, selected);
+            }
+          } catch (e, s) {
+            Log.error('Comic cover', e, s);
+            if (context.mounted) context.showMessage(message: 'Failed to set the cover'.tl);
+          }
+        },
+      ),
+      if (ComicCoverStore.reference(comic.sourceKey, comic.id) != null ||
+          (_isCollection && ComicCollectionStore.find(comic.id)?.customCover.isNotEmpty == true))
+        MenuEntry(
+          icon: Icons.restart_alt,
+          text: 'Restore default cover'.tl,
+          onClick: () => ComicCoverStore.reset(comic.sourceKey, comic.id),
+        ),
       // Per-comic AI translation switch. Toggling notifies the service, which
       // the detail page listens to, so the pre-translate button appears/hides
       // in sync (when the engine is also ready).
@@ -600,12 +717,14 @@ abstract mixin class _ComicPageActions {
             ? "Disable AI translation".tl
             : "Enable AI translation".tl,
         color: translationEnabled ? context.colorScheme.primary : null,
-        onClick: () {
-          ImageTranslationService.setEnabledForComic(
+        onClick: () async {
+          final changed = await TranslationGuidePage.requestComicChange(
+            context,
             comic.id,
             comic.sourceKey,
             !translationEnabled,
           );
+          if (!changed || !context.mounted) return;
           context.showMessage(
             message: translationEnabled
                 ? "AI translation disabled".tl
@@ -715,23 +834,8 @@ abstract mixin class _ComicPageActions {
       if (!_isCollection)
         MenuEntry(
           icon: Icons.hub_outlined,
-          text: "Related Sources".tl,
-          onClick: () {
-            showRelatedSourcesDialog(
-              context,
-              Comic(
-                comic.title,
-                comic.cover,
-                comic.id,
-                comic.subTitle,
-                comic.plainTags,
-                comic.description ?? '',
-                comic.sourceKey,
-                comic.maxPage,
-                null,
-              ),
-            );
-          },
+          text: "Linked entries".tl,
+          onClick: _showRelatedSourcesManager,
         ),
       if (!_isCollection)
         MenuEntry(
@@ -753,6 +857,11 @@ abstract mixin class _ComicPageActions {
           },
         ),
       MenuEntry(icon: Icons.block, text: "Block".tl, onClick: blockThisComic),
+      MenuEntry(
+        icon: Icons.rule,
+        text: 'Matched blocking rules'.tl,
+        onClick: _showBlockingMatches,
+      ),
     ]);
   }
 

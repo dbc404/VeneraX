@@ -21,8 +21,22 @@ class HistoryImageProvider
   @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
     var url = history.cover;
-    if (!url.contains('/')) {
-      var localComic = LocalManager().find(history.id, history.type);
+    final relativeCover = isRelativeComicCover(url);
+    final localComic =
+        LocalManager().isInitialized &&
+            (history.type == ComicType.local || relativeCover || url.isEmpty)
+        ? LocalManager().find(history.id, history.type) ??
+              (history.type == ComicType.local
+                  ? LocalManager().findSyncedCopy(history.id, history.title)
+                  : null)
+        : null;
+    // A later repair can replace the registered cover without rewriting history.
+    if (history.type == ComicType.local ||
+        url.isEmpty ||
+        (relativeCover &&
+            (!url.contains('/') ||
+                isRepairedComicCover(url) ||
+                url == localComic?.cover))) {
       if (localComic != null) {
         // Delegate to the local provider so a missing/renamed cover file falls
         // back to scanning the comic directory (issue #38) instead of throwing
@@ -42,7 +56,13 @@ class HistoryImageProvider
       checkStop();
       url = comic.data.cover;
       history.cover = url;
-      HistoryManager().addHistory(history);
+      // Keep the row's list visibility: this fetch can land after the user
+      // deleted the record, and a plain add would put it back (issue #270).
+      final current = HistoryManager().find(history.id, history.type);
+      if (current != null) {
+        current.cover = url;
+        HistoryManager().updateHistoryKeepingVisibility(current);
+      }
     }
     await for (var progress in ImageDownloader.loadThumbnail(
       url,
@@ -68,4 +88,16 @@ class HistoryImageProvider
 
   @override
   String get key => "history${history.id}${history.type.value}";
+
+  /// [load] resolves a missing cover and writes it back to [History.cover]
+  /// before downloading, so this matches what was actually fetched.
+  @override
+  String get diskCacheKey => ImageDownloader.thumbnailCacheKey(
+    history.cover,
+    history.type.sourceKey,
+    history.id,
+  );
+
+  @override
+  String? get fallbackUrl => history.cover;
 }

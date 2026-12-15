@@ -7,6 +7,8 @@ import 'package:venera/foundation/log.dart';
 import 'package:venera/foundation/res.dart';
 import 'package:venera/foundation/webdav_library_store.dart';
 import 'package:venera/network/app_dio_io.dart';
+import 'package:venera/utils/io.dart';
+import 'package:venera/utils/webdav_upload.dart';
 import 'package:webdav_client/webdav_client.dart' as webdav;
 import 'package:xml/xml.dart';
 
@@ -257,6 +259,34 @@ class WebdavLibraryClient {
       Log.error('WebdavLibrary', e, s);
       return Res.error(e.toString());
     }
+  }
+
+  /// Reads each parent once, even for comics with hundreds of chapters.
+  Future<Map<String, DateTime>> chapterModifiedTimes(Iterable<String> ids) async {
+    final paths = {for (final id in ids) id: WebdavLibrary.ensureDir(id)};
+    final parents = paths.values.map((path) {
+      final chapter = path.substring(0, path.length - 1);
+      final end = chapter.lastIndexOf('/');
+      return end <= 0 ? '/' : chapter.substring(0, end + 1);
+    }).toSet();
+    final times = <String, DateTime>{};
+    final client = _newClient();
+    for (final parent in parents) {
+      for (final file in await client.readDir(parent)) {
+        final time = file.mTime;
+        if (file.isDir != true ||
+            time == null ||
+            time.millisecondsSinceEpoch <= 0) {
+          continue;
+        }
+        final path = file.path ?? '$parent${file.name ?? ''}';
+        times[WebdavLibrary.ensureDir(path)] = time;
+      }
+    }
+    return {
+      for (final entry in paths.entries)
+        if (times[entry.value] case final time?) entry.key: time,
+    };
   }
 
   /// Loads a comic's detail: chapters (subfolders) or a single implicit chapter
@@ -542,13 +572,23 @@ class WebdavLibraryClient {
 
   /// Streams a local file to [remotePath]. Uses the long transfer-window
   /// timeout since an image/cover upload is a real transfer, not a probe.
+  ///
+  /// Goes through [writeFileStreamed] rather than the client's own
+  /// writeFromFile: a local library kept in a user-picked directory cannot be
+  /// read as a stream the way that expects, which aborted every migration
+  /// before its first request (#285).
   Future<void> uploadFile(
     String localPath,
     String remotePath, {
     void Function(int count, int total)? onProgress,
   }) async {
     final client = _newClient(WebdavLibrary.transferTimeout);
-    await client.writeFromFile(localPath, remotePath, onProgress: onProgress);
+    await writeFileStreamed(
+      client,
+      File(localPath),
+      remotePath,
+      onProgress: onProgress,
+    );
   }
 
   /// Number of named entries in [remoteDir], or -1 when it does not exist or

@@ -16,10 +16,17 @@ class _ChaptersViewState extends State<_ChaptersView> {
 
   var downloaded = <String>[];
 
+  List<int> get _visibleIndices => [
+    for (final chapter in widget.reader.chapterOrder)
+      if (!widget.reader.isChapterHidden(chapter) ||
+          widget.reader.chapter == chapter)
+        chapter - 1,
+  ];
+
   @override
   void initState() {
     super.initState();
-    int epIndex = widget.reader.chapter - 2;
+    final epIndex = _visibleIndices.indexOf(widget.reader.chapter - 1) - 1;
     _scrollController = ScrollController(
       initialScrollOffset: (epIndex * 48.0 + 52).clamp(0, double.infinity),
     );
@@ -33,6 +40,10 @@ class _ChaptersViewState extends State<_ChaptersView> {
   Widget build(BuildContext context) {
     var chapters = widget.reader.widget.chapters!;
     var current = widget.reader.chapter - 1;
+    // Flat 0-based indices still shown after "hide duplicate chapters". The
+    // current chapter is kept even when hidden, so a history entry pointing at
+    // a duplicate still highlights something.
+    final visible = _visibleIndices;
     return Scaffold(
       body: SmoothCustomScrollView(
         controller: _scrollController,
@@ -61,10 +72,8 @@ class _ChaptersViewState extends State<_ChaptersView> {
           ),
           SliverList(
             delegate: SliverChildBuilderDelegate(
-              (context, index) {
-                if (desc) {
-                  index = chapters.length - 1 - index;
-                }
+              (context, i) {
+                var index = visible[desc ? visible.length - 1 - i : i];
                 var chapter = chapters.titles.elementAt(index);
                 return _ChapterListTile(
                   onTap: () {
@@ -77,7 +86,7 @@ class _ChaptersViewState extends State<_ChaptersView> {
                       downloaded.contains(chapters.ids.elementAt(index)),
                 );
               },
-              childCount: chapters.length,
+              childCount: visible.length,
             ),
           ),
         ],
@@ -122,10 +131,9 @@ class _GroupedChaptersViewState extends State<_GroupedChaptersView>
       initialIndex: index - 1,
     );
     initialGroupName = chapters.groups.elementAt(index - 1);
-    var epIndexAtGroup = widget.reader.chapter - 1;
-    for (var i = 0; i < index - 1; i++) {
-      epIndexAtGroup -= chapters.getGroupByIndex(i).length;
-    }
+    final epIndexAtGroup = _visibleChapters(
+      initialGroupName,
+    ).indexOf(widget.reader.chapter);
     _scrollController = ScrollController(
       initialScrollOffset: (epIndexAtGroup * 48.0).clamp(0, double.infinity),
     );
@@ -154,23 +162,36 @@ class _GroupedChaptersViewState extends State<_GroupedChaptersView>
     );
   }
 
-  Widget buildGroup(String groupName) {
+  List<int> _visibleChapters(String groupName) {
     var group = chapters.getGroup(groupName);
+    // Flat 1-based chapter number of this group's first entry.
+    var base = 1;
+    for (var g in chapters.groups) {
+      if (g == groupName) break;
+      base += chapters.getGroup(g).length;
+    }
+    // Chapters of this group in reading order that survive "hide duplicate
+    // chapters"; the current chapter is kept even when hidden.
+    return [
+      for (final chapter in widget.reader.chapterOrder)
+        if (chapter >= base &&
+            chapter < base + group.length &&
+            (!widget.reader.isChapterHidden(chapter) ||
+                widget.reader.chapter == chapter))
+          chapter,
+    ];
+  }
+
+  Widget buildGroup(String groupName) {
+    final visible = _visibleChapters(groupName);
     return SmoothCustomScrollView(
       controller: initialGroupName == groupName ? _scrollController : null,
       slivers: [
         SliverList(
           delegate: SliverChildBuilderDelegate(
-            (context, index) {
-              var name = group.values.elementAt(index);
-              var i = 0;
-              for (var g in chapters.groups) {
-                if (g == groupName) {
-                  break;
-                }
-                i += chapters.getGroup(g).length;
-              }
-              i += index + 1;
+            (context, position) {
+              final i = visible[position];
+              final name = chapters.titles.elementAt(i - 1);
               return _ChapterListTile(
                 onTap: () {
                   widget.reader.toChapter(i);
@@ -178,10 +199,12 @@ class _GroupedChaptersViewState extends State<_GroupedChaptersView>
                 },
                 title: name,
                 isActive: widget.reader.chapter == i,
-                isDownloaded: downloaded.contains(group.keys.elementAt(index)),
+                isDownloaded: downloaded.contains(
+                  chapters.ids.elementAt(i - 1),
+                ),
               );
             },
-            childCount: group.length,
+            childCount: visible.length,
           ),
         ),
       ],

@@ -3,14 +3,17 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 import 'package:venera/foundation/app.dart';
+import 'package:venera/foundation/comic_cover_store.dart';
+import 'package:venera/foundation/follow_update_scope.dart';
 import 'package:venera/foundation/image_translation/llm_translator.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/foundation/source_platform.dart';
 import 'package:venera/utils/data_sync.dart';
 import 'package:venera/utils/init.dart';
 import 'package:venera/utils/io.dart';
+import 'package:venera/utils/sync_skip.dart';
 
-class Appdata with Init {
+class Appdata with Init, ChangeNotifier {
   Appdata._create();
 
   final Settings settings = Settings._create();
@@ -18,8 +21,10 @@ class Appdata with Init {
   var searchHistory = <String>[];
 
   bool _isSavingData = false;
+  static const pendingCoversKey = 'webdavCustomCoversSkipped';
 
   Future<void> saveData([bool sync = true]) async {
+    final skippedCovers = isSyncSkipped(ComicCoverStore.settingsKey);
     while (_isSavingData) {
       await Future.delayed(const Duration(milliseconds: 20));
     }
@@ -31,9 +36,13 @@ class Appdata with Init {
       // Atomic replace: a kill mid-write used to truncate appdata.json, and
       // the load path resets a corrupt file — silently wiping every setting
       // (WebDAV credentials, dataVersion, ...) on the next launch.
-      futures.add(
-        writeStringAtomic(FilePath.join(App.dataPath, 'appdata.json'), data),
-      );
+      if (App.isBackgroundTask) {
+        writeStringAtomicSync(FilePath.join(App.dataPath, 'appdata.json'), data);
+      } else {
+        futures.add(
+          writeStringAtomic(FilePath.join(App.dataPath, 'appdata.json'), data),
+        );
+      }
 
       var disableSyncFields = json["settings"]["disableSyncFields"] as String;
       var json4sync = jsonDecode(data);
@@ -41,18 +50,27 @@ class Appdata with Init {
       for (var field in disabledFields) {
         json4sync["settings"].remove(field);
       }
+      if (disabledFields.contains(searchHistoryField)) {
+        json4sync.remove('searchHistory');
+      }
       var data4sync = jsonEncode(json4sync);
-      futures.add(
-        writeStringAtomic(
-          FilePath.join(App.dataPath, 'syncdata.json'),
-          data4sync,
-        ),
-      );
-
-      await Future.wait(futures);
+      if (App.isBackgroundTask) {
+        writeStringAtomicSync(FilePath.join(App.dataPath, 'syncdata.json'), data4sync);
+      } else {
+        futures.add(
+          writeStringAtomic(FilePath.join(App.dataPath, 'syncdata.json'), data4sync),
+        );
+        await Future.wait(futures);
+      }
     } finally {
       _isSavingData = false;
     }
+    if (skippedCovers && implicitData[pendingCoversKey] != true) {
+      implicitData[pendingCoversKey] = true;
+      await writeImplicitData();
+    }
+    // Collection settings can change in place without invoking Settings.[]=.
+    notifyListeners();
     if (sync) {
       // Funnel through the auto-upload gate: honors the user's auto-sync
       // toggle (a configured-but-disabled device must NOT upload on every
@@ -115,10 +133,19 @@ class Appdata with Init {
     "appLockCredential",
     "batteryOptimizationPrompted",
     "customImageProcessing",
+    "comicCacheDirectory",
+    "imageTranslationScripts",
     "webdav",
     "disableSyncFields",
     "deviceId",
     "followUpdatesFolder",
+    // Which favorite folders this device follows. Folder sets differ between
+    // devices, and tracking a folder is a per-device choice — same policy as
+    // the legacy single-folder key above. The re-check interval is a plain
+    // preference and does sync.
+    "followUpdatesFolders",
+    "followUpdatesAllFolders",
+    "followUpdatesFoldersMigrated",
     // Whether this device participates in local-comic-library sync is a
     // per-device choice, same policy as the image-pack toggle below: a
     // low-memory device can opt out of receiving (and sending) the local
@@ -128,11 +155,14 @@ class Appdata with Init {
     // Launcher icon is a per-device choice: the alias enabled on this device's
     // system must not propagate to (or be overwritten by) another device.
     "appLauncherIcon",
-    // Per-source origin/offering provenance is device-local: originId reflects
-    // where THIS device installed each source, and libraryIds/updateLibraryId
-    // are rebuilt from the library list on every update check. Syncing it
-    // whole-blob would let one device's map overwrite another's non-derivable
-    // originId. The library list itself (comicSourceLibraries) still syncs.
+    // Per-source offering provenance is device-local: libraryIds and
+    // updateLibraryId are rebuilt from the library list on every update check,
+    // and syncing the map whole-blob would let one device's copy overwrite
+    // another's records. The install origin inside it — which library a source
+    // updates through, the one part the user actually chose — is mirrored into
+    // `comicSourceOrigins`, which does sync and merges per key
+    // (ComicSourceLibraryManager.adoptSyncedOrigins). The library list itself
+    // (comicSourceLibraries) syncs too.
     "comicSourceProvenance",
     // Night mode's on/off state is device-local runtime state, not a portable
     // preference (#125). When "follow system dark mode" is on it's purely
@@ -149,20 +179,42 @@ class Appdata with Init {
     // device's own system animations look like, so it stays with the device
     // (#194) rather than travelling from one phone to a tablet or desktop.
     "enablePredictiveBack",
+    // E-ink refresh is tuned to this device's panel; a phone or desktop
+    // receiving it would flash on every page turn.
+    "einkFullRefresh",
+    "einkRefreshColor",
+    "einkRefreshInterval",
+    "einkRefreshDuration",
+    "einkRipplePageTurn",
+    "einkRippleSpeed",
     // Throughput presets and their raw values are device-local. A desktop's
     // custom concurrency must never replace a phone's memory-safe tuning.
     "imageTranslationPerformancePreset",
+    "imageTranslationAcceleration",
     "imageTranslationPreBatchPages",
     "imageTranslationOcrWorkers",
     "imageTranslationImageConcurrency",
     "imageTranslationLlmConcurrency",
+    // Installed model files and their performance costs are device-specific.
+    "imageTranslationBubbleEnhancement",
+    "imageTranslationStrokeEnhancement",
+    // Shortcuts follow the machine: modifiers differ between macOS and the
+    // rest, and a global hotkey free on one PC may be taken on another.
+    "keyboardShortcuts",
   ];
 
+  /// [customFields] are the user's `disableSyncFields` entries; category
+  /// tokens expand to every key they cover (see [SyncSkipSelection]).
   @visibleForTesting
   static Set<String> syncDisabledFields(Iterable<String> customFields) => {
     ..._disableSync,
-    ...customFields,
+    ...SyncSkipSelection.fromEntries(customFields).skippedFields,
   };
+
+  /// Whether this device keeps [field] out of WebDAV sync.
+  bool isSyncSkipped(String field) => syncDisabledFields(
+    splitField(settings["disableSyncFields"] as String),
+  ).contains(field);
 
   /// Sync data from another device.
   ///
@@ -171,17 +223,16 @@ class Appdata with Init {
   /// just-downloaded (and possibly stale) data straight back to the server.
   /// Hence the final [saveData] is called with `sync: false`.
   void syncData(Map<String, dynamic> data) {
+    final disabledFields = syncDisabledFields(
+      splitField(settings["disableSyncFields"] as String),
+    );
     if (data['settings'] is Map) {
       var settings = data['settings'] as Map<String, dynamic>;
-
-      List<String> customDisableSync = splitField(
-        this.settings["disableSyncFields"] as String,
-      );
 
       int localDataVersion = _asVersion(this.settings['dataVersion']);
 
       for (var key in settings.keys) {
-        if (!syncDisabledFields(customDisableSync).contains(key)) {
+        if (!disabledFields.contains(key)) {
           this.settings[key] = settings[key];
         }
       }
@@ -198,7 +249,12 @@ class Appdata with Init {
         incomingDataVersion,
       );
     }
-    searchHistory = List.from(data['searchHistory'] ?? []);
+    // Absent when the sender skips it; like a skipped setting, that must
+    // leave this device's copy alone rather than clear it.
+    if (!disabledFields.contains(searchHistoryField) &&
+        data['searchHistory'] is List) {
+      searchHistory = List.from(data['searchHistory']);
+    }
     var implicitDataChanged = false;
     final syncedImplicitData = data['implicitData'];
     if (syncedImplicitData is Map) {
@@ -253,7 +309,13 @@ class Appdata with Init {
     };
   }
 
-  void writeImplicitData() async {
+  Future<void> writeImplicitData() async {
+    if (App.isBackgroundTask) {
+      writeStringAtomicSync(
+        FilePath.join(App.dataPath, 'implicitData.json'), jsonEncode(implicitData),
+      );
+      return;
+    }
     while (_isSavingData) {
       await Future.delayed(const Duration(milliseconds: 20));
     }
@@ -297,14 +359,11 @@ class Appdata with Init {
             : 'custom';
       }
       searchHistory = List.from(json['searchHistory']);
+      if (!App.isBackgroundTask) await ComicCoverStore.pruneUnusedAtStartup(loadedSettings);
     } catch (e) {
       Log.error("Appdata", "Failed to load appdata", e);
       Log.info("Appdata", "Resetting appdata");
       file.deleteIgnoreError();
-    }
-    if ((settings["deviceId"] as String).isEmpty) {
-      settings._data["deviceId"] = const Uuid().v4();
-      await saveData(false);
     }
     try {
       var implicitDataFile = File(FilePath.join(dataPath, 'implicitData.json'));
@@ -317,8 +376,13 @@ class Appdata with Init {
       var implicitDataFile = File(FilePath.join(dataPath, 'implicitData.json'));
       implicitDataFile.deleteIgnoreError();
     }
+    if ((settings["deviceId"] as String).isEmpty) {
+      settings._data["deviceId"] = const Uuid().v4();
+      await saveData(false);
+    }
     _initSourceTypeRegistry();
     LlmProviderStore.migrateLegacyIfNeeded();
+    FollowUpdateScope.migrateLegacyIfNeeded();
     // The 'ai' erase mode was removed; coerce any persisted value back to the
     // default so the settings dropdown doesn't show a blank (unmatched) option.
     if (settings['imageTranslationInpaintMode'] == 'ai') {
@@ -340,6 +404,8 @@ class Settings with ChangeNotifier {
     'comicTileScale': 1.00, // 0.75-1.25
     'color': 'system', // red, pink, purple, green, orange, blue
     'theme_mode': 'system', // light, dark, system
+    'holidayEffects': true,
+    'dismissedHoliday': '',
     'newFavoriteAddTo': 'end', // start, end
     'moveFavoriteAfterRead': 'none', // none, end, start
     'proxy': 'system', // direct, system, proxy string
@@ -350,6 +416,8 @@ class Settings with ChangeNotifier {
     'showFavoriteStatusOnTile': true,
     'showHistoryStatusOnTile': false,
     'showReadLaterStatusOnTile': true,
+    'showCollectionStatusOnTile': true,
+    'showPageCountOnTile': true,
     'blockedWords': [],
     // Tag-only blocklist, separate from blockedWords so a word meant for titles
     // can't silently hide whole tag families. Matched as a substring of a tag's
@@ -358,7 +426,13 @@ class Settings with ChangeNotifier {
     'blockedCommentWords': [],
     'defaultSearchTarget': null,
     'autoPageTurningInterval': 5, // in seconds
+    // Continuous modes only: 'scroll' replaces page turns with steady
+    // scrolling at autoScrollSpeed. See foundation/auto_page_turning.dart.
+    'autoPageTurningMode': 'page', // page, scroll
+    'autoScrollSpeed': 15, // 1 - 30, higher is faster
     'readerMode': 'galleryLeftToRight', // values of [ReaderMode]
+    'adaptiveReading': false,
+    'adaptivePagedMode': 'galleryLeftToRight',
     'enableContinuousChapterReading': true,
     'readerScreenPicNumberForLandscape': 1, // 1 - 5
     'readerScreenPicNumberForPortrait': 1, // 1 - 5
@@ -383,9 +457,11 @@ class Settings with ChangeNotifier {
     'downloadWifiOnly': false, // pause active downloads on metered networks
     'minimizeToTray': false, // Windows 关闭窗口时最小化到系统托盘
     'enableLongPressToZoom': true,
+    'longPressAction': 'menu', // menu, zoom, none
     'longPressZoomPosition': "press", // press, center
     'checkUpdateOnStart': true,
     'autoCleanHistoryDays': '0', // retention days; '0' keeps history forever
+    'clearReadingProgressOnSingleHistoryDelete': false,
     'limitImageWidth': true,
     // Image width as a percentage of viewport height when limitImageWidth is on
     // (40 - 150). Above the window's own width/height ratio the cap stops
@@ -394,6 +470,9 @@ class Settings with ChangeNotifier {
     'imageWidthPercent': 70,
     // Desktop only: enter fullscreen automatically when the reader opens.
     'autoFullscreenOnRead': false,
+    // Desktop keyboard shortcut overrides, action name -> encoded binding
+    // ('' = unbound). Absent actions use the defaults in AppShortcuts.
+    'keyboardShortcuts': <String, dynamic>{},
     // Drop a comic from "Read Later" once reading it starts; history takes over
     // from there.
     'autoRemoveFromReadLater': false,
@@ -409,6 +488,7 @@ class Settings with ChangeNotifier {
     // each other's history on every upload.
     'webdavBackupRetention': 10,
     "disableSyncFields": "", // "field1, field2, ..."
+    "customComicCovers": <String, dynamic>{},
     'dataVersion': 0,
     'quickFavorite': null,
     'enableTurnPageByVolumeKey': true,
@@ -424,28 +504,57 @@ class Settings with ChangeNotifier {
     'requireDisclaimerConsent': false,
     'disclaimerConsented': false,
     'onClickFavorite': 'viewDetail', // viewDetail, read
+    'onClickLocalComic': 'viewDetail', // viewDetail, read
     'enableDnsOverrides': false,
     'dnsOverrides': {},
     // Off by default: logging every successful request costs a disk write per
     // comic page, a steady battery drain. Failures are logged either way.
     'verboseNetworkLog': false,
     'enableCustomImageProcessing': false,
+    'comicCacheDirectory': '',
+    'imageTranslationScripts': <String, dynamic>{},
     'customImageProcessing': defaultCustomImageProcessing,
     'sni': true,
     'autoAddLanguageFilter': 'none', // none, chinese, english, japanese
+    'languageFilterSources': [], // source keys picked by the user
     'comicSourceListUrl': _defaultSourceListUrl,
     'comicSourceLibraries': [],
     'comicSourceProvenance': <String, dynamic>{},
     'comicSourceLibrariesMigrated': false,
     'preloadImageCount': 4,
     'followUpdatesFolder': null,
+    // Follow-updates scope: either every favorite folder, or the folders listed
+    // here. Both device-local (see _disableSync). See FollowUpdateScope.
+    'followUpdatesFolders': [],
+    'followUpdatesAllFolders': false,
+    'followUpdatesFoldersMigrated': false,
+    // Per-source user choice; omitted sources keep date comparison.
+    'followUpdatesSourceModes': <String, dynamic>{},
+    // Hours a comic stays "recently checked" before an automatic check picks it
+    // up again (#263). 24 matches the previous fixed behavior.
+    'followUpdatesIntervalHours': 24,
+    // Whether one check runs right after startup, and a time of day automatic
+    // checks wait for ("HH:mm", empty = any time). Both are preferences, so
+    // unlike the folder scope above they sync.
+    'followUpdatesCheckOnStart': true,
+    'followUpdatesFixedTime': '',
     'initialPage': '0',
+    'returnToHomeOnBack': true,
     'comicListDisplayMode': 'paging', // paging, continuous
     'showPageNumberInReader': true,
     'showSingleImageOnFirstPage': false,
     'enableDoubleTapToZoom': true,
     'reverseChapterOrder': false,
+    // Per-comic chapter order overrides. Values are chapter IDs in display
+    // order and are synced with the rest of the user's settings.
+    'chapterOrderOverrides': <String, dynamic>{},
+    // Gallery pairing moved by hand, per chapter; see GalleryPageShifts.
+    // Synced like chapter order.
+    'galleryPageShifts': <String, dynamic>{},
     'showSystemStatusBar': false,
+    // Mobile only: hold off the screen timeout for the whole reading session,
+    // not just while auto page turning.
+    'readerKeepScreenOn': false,
     'comicSpecificSettings': <String, Map<String, dynamic>>{},
     'deviceSpecificSettings': <String, Map<String, dynamic>>{},
     'deviceId': '',
@@ -455,6 +564,8 @@ class Settings with ChangeNotifier {
     'readerCenterPageOnTurn': false,
     // 连续模式相邻图片之间的间隙（逻辑像素，0 = 紧贴）。
     'readerPageSpacing': 0.0, // 0 - 50
+    // Continuous (top to bottom): cut landscape pages into stacked halves.
+    'splitWidePages': 'off', // off, rightFirst, leftFirst
     'localFavoritesFirst': true,
     'autoCloseFavoritePanel': false,
     'showChapterComments': true, // show chapter comments in reader
@@ -476,13 +587,31 @@ class Settings with ChangeNotifier {
     'readerImageEnhanceClarity': 0.0, // 0.0 - 1.0 mid-radius local contrast
     'readerImageEnhanceContrast': 0.0, // 0.0 - 1.0 level-stretch amount
     'readerImageEnhanceVibrance': 0.0, // 0.0 - 1.0 colour-page saturation lift
+    // E-ink full refresh in gallery modes (see EinkRefresher). Device-local:
+    // flashing only helps an e-ink panel, so it must not follow sync to a phone.
+    'einkFullRefresh': false,
+    'einkRefreshColor': 'white', // white, black, blackThenWhite
+    'einkRefreshInterval': 1, // page turns between refreshes, 1 - 10
+    'einkRefreshDuration': 150, // ms per refresh frame, 50 - 1000
+    // Native page-turn ripple on supported e-readers (see EinkPanel). While
+    // on, it replaces the slide animation of tap and key turns in gallery modes.
+    'einkRipplePageTurn': false,
+    'einkRippleSpeed': 'standard', // slower, standard, faster
     // 本地漫画翻译（模型按需下载，见 foundation/image_translation/）。
     // 注意：翻译是否开启按漫画独立存储于 implicitData
     // ['imageTranslationEnabledComics']，不走这里的全局阅读器设置通道——翻译
     // 消耗 token，绝不能一开即对所有漫画全局生效。此键为历史遗留，已不再读取。
     'enableImageTranslation': false,
-    'imageTranslationSource': 'auto', // auto, ja, zh, en, ko
-    'imageTranslationTarget': 'zh', // zh, zh-TW, en
+    'imageTranslationSource': 'auto', // auto or a code from TranslationSources
+    'imageTranslationTarget': 'zh', // a code from TranslationTargets
+    // User-added target languages, [{code, name}]; synced like providers.
+    'imageTranslationCustomTargets': <dynamic>[],
+    // User-added source languages with their own recognition model
+    // [{code, name, model, dict, height, size}], and an optional replacement
+    // detector {url, size}. Synced; the model files themselves are not, so
+    // each device downloads them.
+    'imageTranslationCustomSources': <dynamic>[],
+    'imageTranslationCustomDetector': <String, dynamic>{},
     'imageTranslationHfEndpoint':
         'https://huggingface.co', // model download endpoint (mirrorable)
     // 用户自己的 OpenAI 兼容端点；App 不预置任何站点或密钥。
@@ -496,9 +625,14 @@ class Settings with ChangeNotifier {
     // 与旧的 url/key 单键同为明文。activeId 指向当前生效的服务商。
     'imageTranslationProviders': <dynamic>[],
     'imageTranslationActiveProviderId': '',
+    // User's replacement for the built-in translation system prompt.
+    // Empty = use the built-in one, so edits to it still reach everyone who
+    // never customized theirs. Syncs: it is a content choice, not device tuning.
+    'imageTranslationPrompt': '',
     // 新手性能档位；非 custom 时由设置页按当前设备写入下方四个兼容参数。
     // 档位与数值均为设备本地设置，不进入跨设备同步。
     'imageTranslationPerformancePreset': 'balanced',
+    'imageTranslationAcceleration': 'auto',
     // 预翻译时把多少页的气泡合并成一次 LLM 请求。1=逐页（默认）；更大值让模型
     // 一次看到更多上下文，译名/语气更连贯并减少请求数，代价是首批结果更晚出、
     // 单次请求更大。仅作用于后台预翻译，阅读器内即时翻译始终逐页。
@@ -515,6 +649,8 @@ class Settings with ChangeNotifier {
     // Dart 估文字笔画并用邻域填充抹掉原文，仅在需要时加描边/半透明底（默认）。
     // 渲染图缓存键会带此模式的标记，切换后自动从已存文本重渲，不重跑 OCR/翻译。
     'imageTranslationInpaintMode': 'smart', // patch, smart
+    'imageTranslationScope': 'all',
+    'imageTranslationBubbleEnhancement': true,
   };
 
   operator [](String key) {
@@ -536,18 +672,54 @@ class Settings with ChangeNotifier {
     setReaderSetting(comicId, sourceKey, "enabled", enabled);
   }
 
+  /// Comic settings entries this device reads and writes in place of its own,
+  /// by "comicId@sourceKey".
+  final _sharedComicSettings = <String, String>{};
+
+  String _comicSettingsKey(String comicId, String sourceKey) {
+    final key = "$comicId@$sourceKey";
+    return _sharedComicSettings[key] ?? key;
+  }
+
+  /// Local comic ids differ per device, so settings made for a local comic on
+  /// another device sit under that device's id. Unless this copy has its own
+  /// enabled, use the enabled entry of one of [syncedIds], so that both
+  /// devices edit the same settings (issue #353).
+  void shareSyncedComicSettings(
+    String comicId,
+    String sourceKey,
+    Iterable<String> syncedIds,
+  ) {
+    final key = "$comicId@$sourceKey";
+    _sharedComicSettings.remove(key);
+    final entries = _data['comicSpecificSettings'] as Map;
+    bool enabled(String entry) => entries[entry]?['enabled'] == true;
+    if (enabled(key)) return;
+    for (final id in syncedIds) {
+      if (enabled("$id@$sourceKey")) {
+        _sharedComicSettings[key] = "$id@$sourceKey";
+        return;
+      }
+    }
+  }
+
   bool isComicSpecificSettingsEnabled(String? comicId, String? sourceKey) {
     if (comicId == null || sourceKey == null) {
       return false;
     }
-    return _data['comicSpecificSettings']["$comicId@$sourceKey"]?["enabled"] ==
+    return _data['comicSpecificSettings'][_comicSettingsKey(
+          comicId,
+          sourceKey,
+        )]?["enabled"] ==
         true;
   }
 
   dynamic getReaderSetting(String comicId, String sourceKey, String key) {
     if (isComicSpecificSettingsEnabled(comicId, sourceKey)) {
-      var comicValue =
-          _data['comicSpecificSettings']["$comicId@$sourceKey"]?[key];
+      var comicValue = _data['comicSpecificSettings'][_comicSettingsKey(
+        comicId,
+        sourceKey,
+      )]?[key];
       if (comicValue != null) {
         return comicValue;
       }
@@ -562,14 +734,49 @@ class Settings with ChangeNotifier {
     dynamic value,
   ) {
     (_data['comicSpecificSettings'] as Map<String, dynamic>).putIfAbsent(
-      "$comicId@$sourceKey",
+      _comicSettingsKey(comicId, sourceKey),
       () => <String, dynamic>{},
     )[key] = value;
     notifyListeners();
   }
 
+  /// Writes [key] into the scope [getReaderSetting] reads it from: the
+  /// comic's own settings when enabled, else this device's, else global.
+  void setEffectiveReaderSetting(
+    String? comicId,
+    String? sourceKey,
+    String key,
+    dynamic value,
+  ) {
+    if (isComicSpecificSettingsEnabled(comicId, sourceKey)) {
+      setReaderSetting(comicId!, sourceKey!, key, value);
+    } else if (isDeviceSpecificSettingsEnabled()) {
+      setDeviceReaderSetting(key, value);
+    } else {
+      this[key] = value;
+    }
+  }
+
+  /// [key] is "comicId@sourceKey".
   void resetComicReaderSettings(String key) {
-    (_data['comicSpecificSettings'] as Map).remove(key);
+    (_data['comicSpecificSettings'] as Map).remove(
+      _sharedComicSettings[key] ?? key,
+    );
+    notifyListeners();
+  }
+
+  bool hasComicReaderSetting(String comicId, String sourceKey, String key) =>
+      isComicSpecificSettingsEnabled(comicId, sourceKey) &&
+      _data['comicSpecificSettings'][_comicSettingsKey(
+            comicId,
+            sourceKey,
+          )]?[key] !=
+          null;
+
+  void resetComicReaderSetting(String comicId, String sourceKey, String key) {
+    (_data['comicSpecificSettings'][_comicSettingsKey(comicId, sourceKey)]
+            as Map?)
+        ?.remove(key);
     notifyListeners();
   }
 
@@ -608,6 +815,15 @@ class Settings with ChangeNotifier {
       return;
     }
     (_data['deviceSpecificSettings'] as Map).remove(deviceId);
+    notifyListeners();
+  }
+
+  bool hasDeviceReaderSetting(String key) =>
+      isDeviceSpecificSettingsEnabled() &&
+      _data['deviceSpecificSettings'][_data['deviceId']]?[key] != null;
+
+  void resetDeviceReaderSetting(String key) {
+    (_data['deviceSpecificSettings'][_data['deviceId']] as Map?)?.remove(key);
     notifyListeners();
   }
 

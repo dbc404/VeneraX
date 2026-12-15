@@ -1,13 +1,16 @@
-import 'dart:async' show Future;
+import 'dart:async';
+import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:venera/foundation/image_translation/translation_config.dart';
 import 'package:venera/foundation/image_translation/translation_service.dart';
 import 'package:venera/foundation/js_engine.dart';
 import 'package:venera/network/images.dart';
+import 'package:venera/utils/file_type.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
 import 'base_image_provider.dart';
+import 'comic_image_codec.dart';
 import 'reader_image.dart' as image_provider;
 import 'package:venera/foundation/appdata.dart';
 
@@ -41,8 +44,10 @@ class ReaderImageProvider
     this.page, {
     this.enableResize = false,
     this.translationKey,
+    this.legacyTranslationKey,
     this.translationConfig,
     this.translated = false,
+    this.translationRevision = 0,
     this.comicTitle = '',
     this.comicCover = '',
     this.chapterTitle = '',
@@ -63,6 +68,11 @@ class ReaderImageProvider
   /// shown before falling back to the original and background translation.
   final String? translationKey;
 
+  /// The key this page's translation was stored under before [translationKey]
+  /// switched to the page ordinal. Non-null only while [imageKey] is the one
+  /// that wrote it, which is what makes the older row addressable at all.
+  final String? legacyTranslationKey;
+
   /// This comic's own language pair + text-removal mode. Non-null exactly when
   /// [translationKey] is.
   final TranslationConfig? translationConfig;
@@ -71,6 +81,7 @@ class ReaderImageProvider
   /// change the provider identity so the reader can swap the image in place
   /// once a background translation completes.
   final bool translated;
+  final int translationRevision;
 
   final String comicTitle;
   final String comicCover;
@@ -79,8 +90,49 @@ class ReaderImageProvider
   @override
   final bool enableResize;
 
-  @override
-  Future<Uint8List> load(chunkEvents, checkStop) async {
+  /// Read processed dimensions from the header when the engine supports it.
+  Future<Size> readDimensions(
+    void Function() checkStop, {
+    Future<ui.ImageDescriptor> Function(ui.ImmutableBuffer) readHeader =
+        ui.ImageDescriptor.encoded,
+  }) async {
+    final chunks = StreamController<ImageChunkEvent>.broadcast();
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    try {
+      checkStop();
+      final bytes = await load(chunks, checkStop);
+      checkStop();
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      try {
+        descriptor = await readHeader(buffer);
+      } catch (_) {
+        if (!isAvifImage(bytes)) rethrow;
+        final codec = await decodeComicImage(bytes);
+        ui.Image? image;
+        try {
+          checkStop();
+          image = (await codec.getNextFrame()).image;
+          checkStop();
+          return Size(image.width.toDouble(), image.height.toDouble());
+        } finally {
+          image?.dispose();
+          codec.dispose();
+        }
+      }
+      checkStop();
+      return Size(descriptor.width.toDouble(), descriptor.height.toDouble());
+    } finally {
+      descriptor?.dispose();
+      buffer?.dispose();
+      await chunks.close();
+    }
+  }
+
+  Future<Uint8List> loadOriginal({
+    void Function(ImageChunkEvent)? onChunk,
+    void Function()? checkStop,
+  }) async {
     Uint8List? imageBytes;
     if (imageKey.startsWith('file://')) {
       var file = File(imageKey);
@@ -96,8 +148,8 @@ class ReaderImageProvider
         cid,
         eid,
       )) {
-        checkStop();
-        chunkEvents.add(
+        checkStop?.call();
+        onChunk?.call(
           ImageChunkEvent(
             cumulativeBytesLoaded: event.currentBytes,
             expectedTotalBytes: event.totalBytes,
@@ -112,6 +164,15 @@ class ReaderImageProvider
     if (imageBytes == null) {
       throw "Error: Empty response body.";
     }
+    return imageBytes;
+  }
+
+  @override
+  Future<Uint8List> load(chunkEvents, checkStop) async {
+    var imageBytes = await loadOriginal(
+      onChunk: chunkEvents.add,
+      checkStop: checkStop,
+    );
     if (translationKey != null) {
       var config = translationConfig ?? TranslationConfig.of(cid, sourceKey);
       var chapter = ImageTranslationService.chapterIdentity(
@@ -135,9 +196,10 @@ class ReaderImageProvider
       var rendered = await resolveReaderTranslation(
         renderStored: () => ImageTranslationService.instance.renderStoredPage(
           translationKey!,
-          imageBytes!,
+          imageBytes,
           config.mode,
           chapter: chapter,
+          legacyCacheKey: legacyTranslationKey,
         ),
         isEngineReady: ImageTranslationService.isReadyForLang(
           config.sourceLang,
@@ -150,12 +212,13 @@ class ReaderImageProvider
             translationKey!,
             cid,
             sourceKey,
-            imageBytes!,
+            imageBytes,
             config,
             () {
               ImageTranslationService.evictImage(this);
             },
             chapter: chapter,
+            legacyCacheKey: legacyTranslationKey,
           );
         },
       );
@@ -221,7 +284,7 @@ class ReaderImageProvider
         }
       }
     }
-    return imageBytes!;
+    return imageBytes;
   }
 
   @override
@@ -232,7 +295,66 @@ class ReaderImageProvider
   @override
   String get key =>
       "$imageKey@$sourceKey@$cid@$eid@$enableResize"
-      "${translationKey == null ? '' : '@tr:$translated'}";
+      "${translationKey == null ? '' : '@tr:$translationKey:${translationConfig?.mode.token}:$translated:$translationRevision'}";
+
+  /// [key] carries resize/translation state that never reaches the disk entry,
+  /// so it cannot double as the eviction key.
+  @override
+  String get diskCacheKey =>
+      ImageDownloader.imageCacheKey(imageKey, sourceKey, cid, eid);
+
+  /// A translated page is rendered locally, so a decode failure there says
+  /// nothing about the server's encoding of the original.
+  @override
+  String? get fallbackUrl => translationKey == null ? imageKey : null;
+}
+
+/// The size a local page decodes to, read from the start of its file without
+/// decoding it; null when that part does not settle it.
+Future<Size?> readLocalImageSize(String path) async {
+  RandomAccessFile? file;
+  ui.ImmutableBuffer? buffer;
+  ui.ImageDescriptor? descriptor;
+  try {
+    if (path.startsWith('file://')) path = path.substring(7);
+    file = await File(path).open();
+    final head = await file.read(128 * 1024);
+    if (!_headGivesDecodedSize(head)) return null;
+    buffer = await ui.ImmutableBuffer.fromUint8List(head);
+    descriptor = await ui.ImageDescriptor.encoded(buffer);
+    return Size(descriptor.width.toDouble(), descriptor.height.toDouble());
+  } catch (_) {
+    return null;
+  } finally {
+    descriptor?.dispose();
+    buffer?.dispose();
+    await file?.close();
+  }
+}
+
+/// Formats whose rotation, if any, is stated before the image data. A cut
+/// off JPEG or PNG header fails to parse rather than giving a wrong size.
+bool _headGivesDecodedSize(Uint8List head) {
+  bool startsWith(int offset, List<int> bytes) {
+    if (head.length < offset + bytes.length) return false;
+    for (var i = 0; i < bytes.length; i++) {
+      if (head[offset + i] != bytes[i]) return false;
+    }
+    return true;
+  }
+
+  if (startsWith(0, const [0xFF, 0xD8, 0xFF]) ||
+      startsWith(0, const [0x89, 0x50, 0x4E, 0x47]) ||
+      startsWith(0, 'GIF8'.codeUnits) ||
+      startsWith(0, 'BM'.codeUnits)) {
+    return true;
+  }
+  if (startsWith(0, 'RIFF'.codeUnits) && startsWith(8, 'WEBP'.codeUnits)) {
+    // A WebP keeps its EXIF block after the image data.
+    if (!startsWith(12, 'VP8X'.codeUnits)) return true;
+    return head.length > 20 && (head[20] & 0x08) == 0;
+  }
+  return false;
 }
 
 /// Reads one page file from the local library.

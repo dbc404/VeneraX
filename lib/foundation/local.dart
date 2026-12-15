@@ -13,10 +13,14 @@ import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/download_keepalive.dart';
 import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/history.dart';
+import 'package:venera/foundation/image_translation/translation_store.dart';
 import 'package:venera/foundation/log.dart';
+import 'package:venera/foundation/session_guard.dart';
 import 'package:venera/foundation/sqlite_connection.dart';
 import 'package:venera/network/download.dart';
 import 'package:venera/pages/reader/reader.dart';
+import 'package:venera/pages/comic_details_page/comic_page.dart';
+import 'package:venera/utils/data_sync.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
 
@@ -68,6 +72,9 @@ class LocalComic with HistoryMixin implements Comic {
 
   final List<String> downloadedChapters;
 
+  /// Verified replacement folders, relative to [baseDir].
+  final Map<String, String> chapterDirectories;
+
   final DateTime createdAt;
 
   @override
@@ -85,6 +92,7 @@ class LocalComic with HistoryMixin implements Comic {
     required this.downloadedChapters,
     required this.createdAt,
     this.description = "",
+    this.chapterDirectories = const {},
   });
 
   LocalComic.fromRow(Row row)
@@ -98,9 +106,20 @@ class LocalComic with HistoryMixin implements Comic {
       cover = row['cover'] as String,
       comicType = ComicType(row['comic_type'] as int),
       downloadedChapters =
-          List.from(jsonDecode(row['downloadedChapters'] as String)),
+          List<String>.from(jsonDecode(row['downloadedChapters'] as String))
+              .toSet()
+              .toList(),
       createdAt = DateTime.fromMillisecondsSinceEpoch(row['created_at'] as int),
-      description = (row['description'] as String?) ?? "";
+      description = (row['description'] as String?) ?? "",
+      chapterDirectories = Map<String, String>.from(
+        jsonDecode(row['chapter_directories'] as String? ?? '{}'),
+      );
+
+  String chapterDirectory(String chapterId) => FilePath.join(
+    baseDir,
+    chapterDirectories[chapterId] ??
+        (hasChapters ? LocalManager.getChapterDirectoryName(chapterId) : ''),
+  );
 
   File get coverFile => File(FilePath.join(baseDir, cover));
 
@@ -108,23 +127,34 @@ class LocalComic with HistoryMixin implements Comic {
       ? directory
       : FilePath.join(LocalManager().path, directory);
 
+  /// Modification times of available chapter directories, keyed by chapter ID.
+  Future<Map<String, DateTime>> chapterModifiedTimes(Iterable<String> ids) async {
+    final times = <String, DateTime>{};
+    for (final id in ids.toSet()) {
+      try {
+        final stat = await Directory(chapterDirectory(id)).stat();
+        if (stat.type == FileSystemEntityType.directory &&
+            stat.modified.millisecondsSinceEpoch > 0) {
+          times[id] = stat.modified;
+        }
+      } on FileSystemException {
+        // Missing or inaccessible chapters have no usable timestamp.
+      } on UnimplementedError {
+        // Some Android document providers do not implement directory stat.
+      }
+    }
+    return times;
+  }
+
+  /// Reads the folder on the calling isolate; use [loadLocalComicStatuses]
+  /// for more than one comic.
   LocalComicStatus get status {
     if (LocalManager().isDownloading(id, comicType)) {
       return LocalComicStatus.downloading;
     }
-    final dir = Directory(baseDir);
-    if (!dir.existsSync()) return LocalComicStatus.notDownloaded;
-    try {
-      final contents = dir.listSync();
-      if (contents.isEmpty) return LocalComicStatus.notDownloaded;
-      final hasContent = contents.any((e) =>
-          e is File || (e is Directory && e.listSync().isNotEmpty));
-      return hasContent
-          ? LocalComicStatus.downloaded
-          : LocalComicStatus.notDownloaded;
-    } catch (_) {
-      return LocalComicStatus.notDownloaded;
-    }
+    return _folderHasPages(baseDir)
+        ? LocalComicStatus.downloaded
+        : LocalComicStatus.notDownloaded;
   }
 
   @override
@@ -149,6 +179,13 @@ class LocalComic with HistoryMixin implements Comic {
 
   void read() {
     var history = HistoryManager().find(id, comicType);
+    final resumedChapter = history?.resolveChapter(chapters);
+    if ((history?.hasReadingProgress == true && resumedChapter == null) ||
+        chapters?.ids.isEmpty == true) {
+      App.rootContext.to(() => ComicPage(id: id, sourceKey: sourceKey));
+      App.rootContext.showMessage(message: historyChapterUnavailableMessage.tl);
+      return;
+    }
     // Local ids are reused after deletion, so a surviving history row may
     // still carry the previous comic's title/cover (issue #135). Refresh the
     // display fields from the comic itself before the reader persists it.
@@ -190,9 +227,13 @@ class LocalComic with HistoryMixin implements Comic {
         cid: id,
         name: title,
         chapters: chapters,
-        initialChapter: history?.ep ?? firstDownloadedChapter,
+        initialChapter: history?.hasReadingProgress == true
+            ? resumedChapter
+            : firstDownloadedChapter,
         initialPage: history?.page,
-        initialChapterGroup: history?.group ?? firstDownloadedChapterGroup,
+        initialChapterGroup: history?.hasReadingProgress == true
+            ? null
+            : firstDownloadedChapterGroup,
         history: history ?? History.fromModel(model: this, ep: 0, page: 0),
         author: subtitle,
         tags: tags,
@@ -216,6 +257,57 @@ class LocalComic with HistoryMixin implements Comic {
   double? get stars => null;
 }
 
+/// Whether [path] holds a page: a file, or a folder that is not empty.
+bool _folderHasPages(String path) {
+  try {
+    final dir = Directory(path);
+    if (!dir.existsSync()) return false;
+    return dir.listSync().any(
+      (e) => e is File || (e is Directory && e.listSync().isNotEmpty),
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+List<bool> _foldersWithPages(List<String> paths) =>
+    overrideIO(() => [for (final path in paths) _folderHasPages(path)]);
+
+// Kept apart so the isolate closure captures nothing but [paths].
+Future<List<bool>> _checkFoldersInBackground(List<String> paths) =>
+    Isolate.run(() => _foldersWithPages(paths));
+
+/// [LocalComic.status] of each of [comics], with the folders read on a
+/// background isolate. A folder picked on Android is listed through the
+/// system document provider, a slow query per folder; run on the UI thread
+/// for a whole list, it froze the app (#349).
+Future<List<LocalComicStatus>> loadLocalComicStatuses(
+  List<LocalComic> comics,
+) async {
+  final statuses = List.filled(comics.length, LocalComicStatus.notDownloaded);
+  final indexes = <int>[];
+  final paths = <String>[];
+  for (var i = 0; i < comics.length; i++) {
+    final comic = comics[i];
+    if (LocalManager().isDownloading(comic.id, comic.comicType)) {
+      statuses[i] = LocalComicStatus.downloading;
+    } else {
+      indexes.add(i);
+      paths.add(comic.baseDir);
+    }
+  }
+  if (paths.isEmpty) return statuses;
+  try {
+    final found = await _checkFoldersInBackground(paths);
+    for (var j = 0; j < indexes.length; j++) {
+      if (found[j]) statuses[indexes[j]] = LocalComicStatus.downloaded;
+    }
+  } catch (e) {
+    Log.warning('Local Comics', 'Unable to check comic folders: $e');
+  }
+  return statuses;
+}
+
 /// Keeps flat local-comic history attached to chapter IDs after a rescan.
 void remapLocalComicHistory(
   History history,
@@ -232,14 +324,19 @@ void remapLocalComicHistory(
     return;
   }
   if (refreshedIds.isEmpty) {
-    history.ep = 0;
-    history.page = 0;
+    if (history.chapterId == null) {
+      history.ep = 0;
+      history.page = 0;
+    }
     history.readEpisode = <String>{};
     return;
   }
 
   final previousIndex = history.ep - 1;
-  if (previousIndex >= 0 && previousIndex < previousIds.length) {
+  if (history.chapterId != null) {
+    final position = history.resolveChapter(refreshed.chapters);
+    if (position != null) history.ep = position;
+  } else if (previousIndex >= 0 && previousIndex < previousIds.length) {
     final refreshedIndex = refreshedIds.indexOf(previousIds[previousIndex]);
     history.ep = refreshedIndex >= 0
         ? refreshedIndex + 1
@@ -460,7 +557,13 @@ class LocalManager with ChangeNotifier {
         .toList();
     if (!cols.contains('description')) {
       _db.execute(
-          "ALTER TABLE comics ADD COLUMN description TEXT NOT NULL DEFAULT '';");
+        "ALTER TABLE comics ADD COLUMN description TEXT NOT NULL DEFAULT '';",
+      );
+    }
+    if (!cols.contains('chapter_directories')) {
+      _db.execute(
+        "ALTER TABLE comics ADD COLUMN chapter_directories TEXT NOT NULL DEFAULT '{}';",
+      );
     }
   }
 
@@ -473,6 +576,12 @@ class LocalManager with ChangeNotifier {
     if (!isInitialized) {
       throw StateError("LocalManager is not initialized; cannot restore");
     }
+    final existing = {
+      for (final row in _db.select('SELECT * FROM comics;'))
+        (row['id'] as String, row['comic_type'] as int): LocalComic.fromRow(
+          row,
+        ),
+    };
     DatabaseGateway.instance.closeManaged(_dbPath);
     try {
       restoreDatabaseFiles({_dbPath: sourcePath});
@@ -480,6 +589,33 @@ class LocalManager with ChangeNotifier {
       _db = DatabaseGateway.instance.openManaged(_dbPath);
     }
     _ensureSchema();
+    // A backup restores metadata; downloaded folders belong to this device.
+    for (final row in _db.select('SELECT * FROM comics;')) {
+      final restored = LocalComic.fromRow(row);
+      final local = existing[(restored.id, restored.comicType.value)];
+      if (local != null && Directory(local.baseDir).existsSync()) {
+        _db.execute(
+          'UPDATE comics SET directory = ?, chapter_directories = ?, cover = ? WHERE id = ? AND comic_type = ?;',
+          [
+            local.directory,
+            jsonEncode(local.chapterDirectories),
+            local.coverFile.existsSync() ? local.cover : restored.cover,
+            restored.id,
+            restored.comicType.value,
+          ],
+        );
+      } else {
+        final directories = {
+          for (final entry in restored.chapterDirectories.entries)
+            if (Directory(restored.chapterDirectory(entry.key)).existsSync())
+              entry.key: entry.value,
+        };
+        _db.execute(
+          'UPDATE comics SET chapter_directories = ? WHERE id = ? AND comic_type = ?;',
+          [jsonEncode(directories), restored.id, restored.comicType.value],
+        );
+      }
+    }
     notifyListeners();
   }
 
@@ -487,6 +623,8 @@ class LocalManager with ChangeNotifier {
   /// up to the configured parallelism. Tasks the user manually paused stay
   /// paused (wasRunning was persisted as false for them).
   void _autoResumeDownloads() {
+    // Safe mode: the queue is restored, and stays paused until the user says.
+    if (SessionGuard.safeMode) return;
     final limit = _maxParallelDownloads;
     var started = 0;
     for (final t in downloadingTasks) {
@@ -501,30 +639,49 @@ class LocalManager with ChangeNotifier {
     }
   }
 
+  /// Ids are never handed out twice. History, favorites and the domain mirror
+  /// are keyed by id and can outlive a deleted comic (restored backups, other
+  /// devices), so a reused id would inherit them (issues #135, #316).
+  /// Time-based so devices adding comics independently don't collide either.
   String findValidId(ComicType type) {
     final res = _db.select(
-      '''
-      SELECT id FROM comics WHERE comic_type = ?
-      ORDER BY CAST(id AS INTEGER) DESC
-      LIMIT 1;
-      ''',
+      'SELECT MAX(CAST(id AS INTEGER)) FROM comics WHERE comic_type = ?;',
       [type.value],
     );
-    if (res.isEmpty) {
-      return '1';
-    }
-    return (int.parse((res.first[0])) + 1).toString();
+    final maxId = (res.first[0] as int?) ?? 0;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return (now > maxId ? now : maxId + 1).toString();
   }
 
   Future<void> add(LocalComic comic, [String? id]) async {
-    var old = find(id ?? comic.id, comic.comicType);
-    var downloaded = List<String>.from(comic.downloadedChapters);
+    final storedId = id ?? comic.id;
+    var old = find(storedId, comic.comicType);
+    var downloaded = comic.downloadedChapters.toSet();
     if (old != null) {
       downloaded.addAll(old.downloadedChapters);
     }
-    _writeComic(comic, id ?? comic.id, downloaded);
+    _writeComic(comic, storedId, downloaded.toList());
     try {
-      const ComicStateRepository().mirrorLocalComic(comic);
+      // Importers pass the real id separately from a placeholder on [comic];
+      // mirroring the placeholder would write another comic's domain row.
+      const ComicStateRepository().mirrorLocalComic(
+        storedId == comic.id
+            ? comic
+            : LocalComic(
+                id: storedId,
+                title: comic.title,
+                subtitle: comic.subtitle,
+                tags: comic.tags,
+                directory: comic.directory,
+                chapters: comic.chapters,
+                cover: comic.cover,
+                comicType: comic.comicType,
+                downloadedChapters: comic.downloadedChapters,
+                createdAt: comic.createdAt,
+                description: comic.description,
+                chapterDirectories: comic.chapterDirectories,
+              ),
+      );
     } catch (_) {}
     notifyListeners();
   }
@@ -534,11 +691,12 @@ class LocalManager with ChangeNotifier {
     String id,
     List<String> downloadedChapters,
   ) {
+    final previous = find(id, comic.comicType);
     _db.execute(
       'INSERT OR REPLACE INTO comics '
       '(id, title, subtitle, tags, directory, chapters, cover, comic_type, '
-      'downloadedChapters, created_at, description) '
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
+      'downloadedChapters, created_at, description, chapter_directories) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
       [
         id,
         comic.title,
@@ -551,8 +709,22 @@ class LocalManager with ChangeNotifier {
         jsonEncode(downloadedChapters),
         comic.createdAt.millisecondsSinceEpoch,
         comic.description,
+        jsonEncode({
+          if (previous?.directory == comic.directory)
+            ...previous!.chapterDirectories,
+          ...comic.chapterDirectories,
+        }),
       ],
     );
+  }
+
+  void updateDownloadedTitle(String id, ComicType type, String title) {
+    if (!isInitialized) return;
+    _db.execute(
+      'UPDATE comics SET title = ? WHERE id = ? AND comic_type = ? AND title <> ?',
+      [title, id, type.value, title],
+    );
+    if (_db.updatedRows != 0) notifyListeners();
   }
 
   /// Replaces a pure local comic after a successful directory rescan.
@@ -568,7 +740,9 @@ class LocalManager with ChangeNotifier {
       const ComicStateRepository().mirrorLocalComic(comic);
     } catch (_) {}
     if (existingHistory != null) {
-      HistoryManager().addHistory(existingHistory);
+      // A rescan refreshes metadata only; it must not pull a record the user
+      // deleted back into the history list (issue #270).
+      HistoryManager().updateHistoryKeepingVisibility(existingHistory);
     }
 
     final favorites = LocalFavoritesManager();
@@ -606,12 +780,22 @@ class LocalManager with ChangeNotifier {
     notifyListeners();
   }
 
+  /// The library's order, shared by its page and the home preview (#351).
+  /// Kept on this device only.
+  LocalSortType get sortType => LocalSortType.fromString(
+    appdata.implicitData['local_sort']?.toString() ?? 'default',
+  );
+
+  set sortType(LocalSortType value) {
+    if (value == sortType) return;
+    appdata.implicitData['local_sort'] = value.value;
+    unawaited(appdata.writeImplicitData());
+    notifyListeners();
+  }
+
   List<LocalComic> getComics(LocalSortType sortType) {
     if (sortType == LocalSortType.lastRead) {
       return _getComicsSortedByLastRead();
-    }
-    if (sortType == LocalSortType.author) {
-      return _getComicsSortedByAuthor();
     }
     String orderColumn;
     String orderDir;
@@ -635,36 +819,47 @@ class LocalManager with ChangeNotifier {
     var res = _db.select('''
       SELECT * FROM comics ORDER BY $orderColumn $orderDir;
     ''');
-    return res.map((row) => LocalComic.fromRow(row)).toList();
+    final comics = res.map((row) => LocalComic.fromRow(row)).toList();
+    if (sortType == LocalSortType.author) sortLocalComicsByAuthor(comics);
+    return comics;
   }
+
+  /// Every comic in the library, without reading the rest of its row.
+  List<ComicID> allComicIds() => [
+    for (final row in _db.select('SELECT id, comic_type FROM comics;'))
+      ComicID(ComicType(row['comic_type'] as int), row['id'] as String),
+  ];
 
   List<LocalComic> getComicsByStatus(LocalComicStatus status, LocalSortType sortType) {
     return getComics(sortType).where((c) => c.status == status).toList();
   }
 
-  bool hasComicsWithImages() {
-    return getComics(LocalSortType.defaultSort).any(
-      (c) => c.status == LocalComicStatus.downloaded,
-    );
-  }
-
-  List<LocalComic> _getComicsSortedByAuthor() {
-    var res = _db.select('SELECT * FROM comics;');
-    var comics = res.map((row) => LocalComic.fromRow(row)).toList();
-    comics.sort((a, b) => a.subtitle.compareTo(b.subtitle));
-    return comics;
+  Future<bool> hasComicsWithImages() async {
+    final comics = getComics(LocalSortType.defaultSort);
+    for (var start = 0; start < comics.length; start += 20) {
+      final statuses = await loadLocalComicStatuses(
+        comics.skip(start).take(20).toList(),
+      );
+      if (statuses.contains(LocalComicStatus.downloaded)) return true;
+    }
+    return false;
   }
 
   List<LocalComic> _getComicsSortedByLastRead() {
     var allComics = _db.select('SELECT * FROM comics;');
     var comics = allComics.map((row) => LocalComic.fromRow(row)).toList();
-    comics.sort((a, b) {
-      var historyA = HistoryManager().find(a.id, a.comicType);
-      var historyB = HistoryManager().find(b.id, b.comicType);
-      var timeA = historyA?.time ?? DateTime.fromMillisecondsSinceEpoch(0);
-      var timeB = historyB?.time ?? DateTime.fromMillisecondsSinceEpoch(0);
-      return timeB.compareTo(timeA);
-    });
+    // One lookup per comic: a local history lookup also checks records synced
+    // from other devices, too costly to repeat inside the comparator.
+    final readAt = <LocalComic, int>{
+      for (final comic in comics)
+        comic:
+            HistoryManager()
+                .find(comic.id, comic.comicType)
+                ?.time
+                .millisecondsSinceEpoch ??
+            0,
+    };
+    comics.sort((a, b) => readAt[b]!.compareTo(readAt[a]!));
     return comics;
   }
 
@@ -677,6 +872,20 @@ class LocalManager with ChangeNotifier {
       return null;
     }
     return LocalComic.fromRow(res.first);
+  }
+
+  /// Local ids are assigned per device ([findValidId]), so history synced from
+  /// another device names that device's id. The title is what both copies
+  /// share: pair [id] with the comic here that carries [title], but only when
+  /// [id] is not in use here and exactly one comic matches (issue #348).
+  LocalComic? findSyncedCopy(String id, String title) {
+    if (!isInitialized || title.isEmpty) return null;
+    if (find(id, ComicType.local) != null) return null;
+    final res = _db.select(
+      'SELECT * FROM comics WHERE comic_type = ? AND title = ? LIMIT 2;',
+      [ComicType.local.value, title],
+    );
+    return res.length == 1 ? LocalComic.fromRow(res.first) : null;
   }
 
   @override
@@ -737,13 +946,12 @@ class LocalManager with ChangeNotifier {
     if (ep is! String && ep is! int) {
       throw "Invalid ep";
     }
-    var directory = Directory(comic.baseDir);
+    var directory = Directory(comic.chapterDirectory(''));
     if (comic.hasChapters) {
       var cid = ep is int
           ? comic.chapters!.ids.elementAt(ep - 1)
           : (ep as String);
-      cid = getChapterDirectoryName(cid);
-      directory = Directory(FilePath.join(directory.path, cid));
+      directory = Directory(comic.chapterDirectory(cid));
     }
     var files = <File>[];
     await for (var entity in directory.list()) {
@@ -768,6 +976,20 @@ class LocalManager with ChangeNotifier {
       }
       return a.name.compareTo(b.name);
     });
+    // Native local comics use their own files as the complete chapter.
+    // Downloaded remote comics may be missing pages and must use source totals.
+    if (comic.comicType == ComicType.local) {
+      final chapterId = comic.hasChapters
+          ? (ep is int ? comic.chapters!.ids.elementAt(ep - 1) : ep as String)
+          : '0';
+      final store = TranslationStore();
+      if (store.recordChapterPageCount(
+            'local', comic.id, chapterId, files.length,
+          ) &&
+          store.hasTranslationsForComic('local', comic.id)) {
+        DataSync().onTranslationsChanged();
+      }
+    }
     return files.map((e) => "file://${e.path}").toList();
   }
 
@@ -796,6 +1018,7 @@ class LocalManager with ChangeNotifier {
             downloadedChapters: comic.downloadedChapters,
             createdAt: comic.createdAt,
             description: comic.description,
+            chapterDirectories: comic.chapterDirectories,
           ),
         );
       }
@@ -830,9 +1053,9 @@ class LocalManager with ChangeNotifier {
     return Directory(FilePath.join(path, dir)).create().then((value) => value);
   }
 
-  void completeTask(DownloadTask task) {
+  Future<void> completeTask(DownloadTask task) async {
     final finishedTitle = task.title;
-    add(task.toLocalComic());
+    await add(task.toLocalComic());
     downloadingTasks.remove(task);
     notifyListeners();
     saveCurrentDownloadingTasks();
@@ -1051,7 +1274,7 @@ class LocalManager with ChangeNotifier {
   }
 
   Timer? _saveDebounce;
-  bool _isSavingTasks = false;
+  Completer<void>? _savingTasks;
   bool _saveTasksAgain = false;
 
   /// Debounced, low-priority persistence for the high-frequency per-image
@@ -1078,11 +1301,13 @@ class LocalManager with ChangeNotifier {
   /// concurrent `writeAsString` calls can never interleave and corrupt
   /// downloading_tasks.json — see B4. Writes to a temp file then renames.
   Future<void> _flushDownloadingTasks() async {
-    if (_isSavingTasks) {
+    final pending = _savingTasks;
+    if (pending != null) {
       _saveTasksAgain = true;
-      return;
+      return pending.future;
     }
-    _isSavingTasks = true;
+    final finished = Completer<void>();
+    _savingTasks = finished;
     try {
       final path = FilePath.join(App.dataPath, 'downloading_tasks.json');
       final tmp = '$path.tmp';
@@ -1106,7 +1331,8 @@ class LocalManager with ChangeNotifier {
     } catch (e) {
       Log.error("LocalManager", "Failed to save downloading tasks: $e");
     } finally {
-      _isSavingTasks = false;
+      _savingTasks = null;
+      finished.complete();
     }
   }
 
@@ -1218,8 +1444,16 @@ class LocalManager with ChangeNotifier {
         .toList();
     if (newDownloadedChapters.isNotEmpty) {
       _db.execute(
-        'UPDATE comics SET downloadedChapters = ? WHERE id = ? AND comic_type = ?;',
-        [jsonEncode(newDownloadedChapters), c.id, c.comicType.value],
+        'UPDATE comics SET downloadedChapters = ?, chapter_directories = ? WHERE id = ? AND comic_type = ?;',
+        [
+          jsonEncode(newDownloadedChapters),
+          jsonEncode({
+            for (final entry in c.chapterDirectories.entries)
+              if (!chapters.contains(entry.key)) entry.key: entry.value,
+          }),
+          c.id,
+          c.comicType.value,
+        ],
       );
     } else {
       _db.execute('DELETE FROM comics WHERE id = ? AND comic_type = ?;', [
@@ -1232,9 +1466,7 @@ class LocalManager with ChangeNotifier {
     }
     var shouldRemovedDirs = <Directory>[];
     for (var chapter in chapters) {
-      var dir = Directory(
-        FilePath.join(c.baseDir, getChapterDirectoryName(chapter)),
-      );
+      var dir = Directory(c.chapterDirectory(chapter));
       if (dir.existsSync()) {
         shouldRemovedDirs.add(dir);
       }
@@ -1246,10 +1478,11 @@ class LocalManager with ChangeNotifier {
   }
 
   void batchDeleteComics(
-    List<LocalComic> comics, [
+    List<LocalComic> comics, {
     bool removeFileOnDisk = true,
-    bool removeFavoriteAndHistory = true,
-  ]) {
+    bool removeFavorites = true,
+    bool removeHistory = true,
+  }) {
     if (comics.isEmpty) {
       return;
     }
@@ -1284,8 +1517,10 @@ class LocalManager with ChangeNotifier {
       }
     }
 
-    if (removeFavoriteAndHistory) {
+    if (removeFavorites) {
       LocalFavoritesManager().batchDeleteComicsInAllFolders(comicIDs);
+    }
+    if (removeHistory) {
       HistoryManager().batchDeleteHistories(comicIDs);
     }
 
@@ -1349,6 +1584,60 @@ class LocalManager with ChangeNotifier {
   }
 }
 
+/// Measures files asynchronously so sorting a large library stays responsive.
+Future<List<LocalComic>> sortLocalComicsBySize(
+  List<LocalComic> comics, {
+  bool descending = false,
+}) async {
+  final sizes = <String, int>{};
+  for (final path in comics.map((c) => c.baseDir).toSet()) {
+    var size = 0;
+    try {
+      await for (final entry in Directory(path).list(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (entry is! File) continue;
+        try {
+          size += await entry.length();
+        } on FileSystemException {
+          // A download or deletion may change files during the scan.
+        }
+      }
+    } on FileSystemException {
+      // Missing or inaccessible files contribute no measurable bytes.
+    }
+    sizes[path] = size;
+  }
+  return List<LocalComic>.of(comics)..sort((a, b) {
+    final bySize = (sizes[a.baseDir] ?? 0).compareTo(sizes[b.baseDir] ?? 0);
+    if (bySize != 0) return descending ? -bySize : bySize;
+    final byTitle = a.title.compareTo(b.title);
+    if (byTitle != 0) return byTitle;
+    final byType = a.comicType.value.compareTo(b.comicType.value);
+    return byType != 0 ? byType : a.id.compareTo(b.id);
+  });
+}
+
+void sortLocalComicsByAuthor(List<LocalComic> comics) {
+  const repository = ComicStateRepository();
+  final keys = <LocalComic, String>{};
+  final separators = RegExp(r'[|,]');
+  for (final comic in comics) {
+    final author = repository.localDisplayAuthor(comic) ?? '';
+    keys[comic] = author
+        .toLowerCase()
+        .split(separators)
+        .map((part) => part.trim())
+        .where((part) => part.isNotEmpty)
+        .join(', ');
+  }
+  comics.sort((a, b) {
+    final byAuthor = keys[a]!.compareTo(keys[b]!);
+    return byAuthor != 0 ? byAuthor : a.title.compareTo(b.title);
+  });
+}
+
 enum LocalSortType {
   defaultSort("default"),
   name("name"),
@@ -1356,11 +1645,15 @@ enum LocalSortType {
   timeDesc("time_desc"),
   timeAsc("time_asc"),
   author("author"),
-  lastRead("last_read");
+  lastRead("last_read"),
+  sizeAsc("size_asc"),
+  sizeDesc("size_desc");
 
   final String value;
 
   const LocalSortType(this.value);
+
+  bool get isSize => this == sizeAsc || this == sizeDesc;
 
   static LocalSortType fromString(String value) {
     for (var type in values) {

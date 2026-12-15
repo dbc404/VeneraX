@@ -19,9 +19,9 @@ class IO {
   ///
   /// Select file and other similar file operations will launch external programs,
   /// causing the app to lose focus. AppLifecycleState will be set to paused.
-  static bool get isSelectingFiles => _isSelectingFiles;
+  static bool get isSelectingFiles => _selectingFiles > 0;
 
-  static bool _isSelectingFiles = false;
+  static int _selectingFiles = 0;
 }
 
 class FilePath {
@@ -200,6 +200,61 @@ Future<void> copyFileStreaming(
   }
 }
 
+/// Reads [file] as a chunked stream through a [RandomAccessFile].
+///
+/// Use this instead of [File.openRead] wherever the path may point inside a
+/// user-picked directory: [AndroidFile] leaves openRead unimplemented, so it
+/// throws while the argument is being evaluated — before the consumer can even
+/// start (#285). RandomAccessFile is implemented for SAF, and unlike
+/// readAsBytes it surfaces a read failure instead of yielding zero bytes.
+///
+/// Each listen opens its own handle and starts from the beginning, so a
+/// consumer that re-sends the body (the WebDAV client replays a request after
+/// an auth challenge) does not get an exhausted stream.
+///
+/// When [expectedLength] is given, a run that ends short of it throws instead of
+/// completing: a caller that already declared that size (an upload's
+/// content-length) would otherwise publish a truncated copy as a success.
+Stream<List<int>> readFileChunked(
+  File file, {
+  int chunkSize = 1 << 20,
+  int? expectedLength,
+}) {
+  return Stream.multi((controller) async {
+    await controller.addStream(
+      _readFileChunks(file, chunkSize, expectedLength),
+    );
+    await controller.close();
+  });
+}
+
+Stream<List<int>> _readFileChunks(
+  File file,
+  int chunkSize,
+  int? expectedLength,
+) async* {
+  final handle = await file.open();
+  var read = 0;
+  try {
+    while (true) {
+      final chunk = await handle.read(chunkSize);
+      if (chunk.isEmpty) break;
+      read += chunk.length;
+      yield chunk;
+    }
+    if (expectedLength != null && read != expectedLength) {
+      throw FileSystemException(
+        'Read $read of $expectedLength bytes',
+        file.path,
+      );
+    }
+  } finally {
+    try {
+      await handle.close();
+    } catch (_) {}
+  }
+}
+
 extension DirectoryExtension on Directory {
   /// Calculate the size of the directory.
   Future<int> get size async {
@@ -289,7 +344,7 @@ Future<void> copyDirectory(Directory source, Directory destination) async {
     } else if (content is Directory) {
       Directory newDirectory = Directory(newPath);
       newDirectory.createSync();
-      copyDirectory(content.absolute, newDirectory.absolute);
+      await copyDirectory(content.absolute, newDirectory.absolute);
     }
   }
 }
@@ -321,19 +376,29 @@ class DirectoryPicker {
   /// The directory may not be usable after the instance is GCed.
   DirectoryPicker();
 
+  String? _scopedPath;
+
   static final _finalizer = Finalizer<String>((path) {
     if (path.startsWith(App.cachePath)) {
       Directory(path).deleteIgnoreError();
     }
     if (App.isIOS || App.isMacOS) {
-      _methodChannel.invokeMethod("stopAccessingSecurityScopedResource");
+      _methodChannel.invokeMethod('stopAccessingSecurityScopedResource', path);
     }
   });
 
   static const _methodChannel = MethodChannel("venera/method_channel");
 
+  Future<void> release() async {
+    final path = _scopedPath;
+    if (path == null) return;
+    _scopedPath = null;
+    _finalizer.detach(this);
+    await _methodChannel.invokeMethod<void>('stopAccessingSecurityScopedResource', path);
+  }
+
   Future<Directory?> pickDirectory({bool directAccess = false}) async {
-    IO._isSelectingFiles = true;
+    IO._selectingFiles++;
     try {
       String? directory;
       if (App.isWindows || App.isLinux) {
@@ -357,11 +422,12 @@ class DirectoryPicker {
         );
       }
       if (directory == null) return null;
-      _finalizer.attach(this, directory);
+      if (App.isIOS || App.isMacOS) _scopedPath = directory;
+      _finalizer.attach(this, directory, detach: this);
       return Directory(directory);
     } finally {
       Future.delayed(const Duration(milliseconds: 100), () {
-        IO._isSelectingFiles = false;
+        IO._selectingFiles--;
       });
     }
   }
@@ -437,7 +503,7 @@ class IOSDirectoryPicker {
 
   // 调用 iOS 目录选择方法
   static Future<String?> selectDirectory() async {
-    IO._isSelectingFiles = true;
+    IO._selectingFiles++;
     try {
       final String? path = await _channel.invokeMethod('selectDirectory');
       return path;
@@ -446,14 +512,30 @@ class IOSDirectoryPicker {
       return e.toString();
     } finally {
       Future.delayed(const Duration(milliseconds: 100), () {
-        IO._isSelectingFiles = false;
+        IO._selectingFiles--;
       });
     }
   }
 }
 
+Future<List<FileSelectResult>> selectComicFiles() async {
+  if (!App.isIOS) {
+    final selected = await selectFile(
+      ext: ['cbz', 'zip', '7z', 'cb7', 'pdf', 'venera_comics'],
+    );
+    return [if (selected != null) selected];
+  }
+  IO._selectingFiles++;
+  try {
+    final files = await file_selector.openFiles();
+    return [for (final file in files) FileSelectResult(file.path)];
+  } finally {
+    Future.delayed(const Duration(milliseconds: 100), () => IO._selectingFiles--);
+  }
+}
+
 Future<FileSelectResult?> selectFile({required List<String> ext}) async {
-  IO._isSelectingFiles = true;
+  IO._selectingFiles++;
   try {
     var extensions = App.isMacOS || App.isIOS ? null : ext;
     file_selector.XTypeGroup typeGroup = file_selector.XTypeGroup(
@@ -470,12 +552,22 @@ Future<FileSelectResult?> selectFile({required List<String> ext}) async {
           mimeType = "*/*";
         }
       }
-      var filePath = await selectFileChannel.invokeMethod(
-        "selectFile",
+      final result = await selectFileChannel.invokeMethod(
+        ext.contains('venera_comics') ? 'selectComicFile' : 'selectFile',
         mimeType,
       );
-      if (filePath == null) return null;
-      file = FileSelectResult(filePath);
+      if (result == null) return null;
+      if (result case {'path': String path, 'name': String name}) {
+        file = FileSelectResult._comic(path, name, () async {
+          if (result['descriptor'] == true) {
+            await selectFileChannel.invokeMethod<void>('releaseComicFile', path);
+          } else if (result['temporary'] == true) {
+            await File(path).deleteIgnoreError();
+          }
+        });
+      } else {
+        file = FileSelectResult(result as String);
+      }
     } else {
       var xFile = await file_selector.openFile(
         acceptedTypeGroups: <file_selector.XTypeGroup>[typeGroup],
@@ -483,28 +575,29 @@ Future<FileSelectResult?> selectFile({required List<String> ext}) async {
       if (xFile == null) return null;
       file = FileSelectResult(xFile.path);
     }
-    if (!ext.contains(file.path.split(".").last)) {
+    if (!ext.contains(file.name.split(".").last.toLowerCase())) {
+      await file.release();
       App.rootContext.showMessage(
-        message: "Invalid file type: ${file.path.split(".").last}",
+        message: "Invalid file type: ${file.name.split(".").last}",
       );
       return null;
     }
     return file;
   } finally {
     Future.delayed(const Duration(milliseconds: 100), () {
-      IO._isSelectingFiles = false;
+      IO._selectingFiles--;
     });
   }
 }
 
 Future<String?> selectDirectory() async {
-  IO._isSelectingFiles = true;
+  IO._selectingFiles++;
   try {
     var path = await file_selector.getDirectoryPath();
     return path;
   } finally {
     Future.delayed(const Duration(milliseconds: 100), () {
-      IO._isSelectingFiles = false;
+      IO._selectingFiles--;
     });
   }
 }
@@ -514,7 +607,7 @@ Future<String?> selectDirectoryIOS() async {
   return IOSDirectoryPicker.selectDirectory();
 }
 
-Future<void> saveFile({
+Future<bool> saveFile({
   Uint8List? data,
   required String filename,
   File? file,
@@ -522,7 +615,7 @@ Future<void> saveFile({
   if (data == null && file == null) {
     throw Exception("data and file cannot be null at the same time");
   }
-  IO._isSelectingFiles = true;
+  IO._selectingFiles++;
   try {
     if (data != null) {
       var cache = FilePath.join(App.cachePath, filename);
@@ -533,8 +626,11 @@ Future<void> saveFile({
       file = File(cache);
     }
     if (App.isMobile) {
-      final params = SaveFileDialogParams(sourceFilePath: file!.path);
-      await FlutterFileDialog.saveFile(params: params);
+      final params = SaveFileDialogParams(
+        sourceFilePath: file!.path,
+        fileName: App.isOhos ? filename : null,
+      );
+      return await FlutterFileDialog.saveFile(params: params) != null;
     } else {
       final result = await file_selector.getSaveLocation(
         suggestedName: filename,
@@ -542,11 +638,13 @@ Future<void> saveFile({
       if (result != null) {
         var xFile = file_selector.XFile(file!.path);
         await xFile.saveTo(result.path);
+        return true;
       }
+      return false;
     }
   } finally {
     Future.delayed(const Duration(milliseconds: 100), () {
-      IO._isSelectingFiles = false;
+      IO._selectingFiles--;
     });
   }
 }
@@ -641,6 +739,8 @@ String? diskFullMessageKey(Object error) {
 
 class FileSelectResult {
   final String path;
+  final String name;
+  final Future<void> Function()? _release;
 
   static final _finalizer = Finalizer<String>((path) {
     if (path.startsWith(App.cachePath)) {
@@ -648,8 +748,14 @@ class FileSelectResult {
     }
   });
 
-  FileSelectResult(this.path) {
+  FileSelectResult(this.path) : name = p.basename(path), _release = null {
     _finalizer.attach(this, path);
+  }
+
+  FileSelectResult._comic(this.path, this.name, this._release);
+
+  Future<void> release() async {
+    await _release?.call();
   }
 
   Future<void> saveTo(String path) async {
@@ -659,6 +765,4 @@ class FileSelectResult {
   Future<Uint8List> readAsBytes() {
     return File(path).readAsBytes();
   }
-
-  String get name => File(path).name;
 }

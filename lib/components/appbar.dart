@@ -81,6 +81,7 @@ class _AppbarState extends State<Appbar> {
       decoration: BoxDecoration(
         color:
             widget.backgroundColor ??
+            Theme.of(context).appBarTheme.backgroundColor ??
             context.colorScheme.surface.toOpacity(0.86),
       ),
       height: _kAppBarHeight + context.padding.top,
@@ -111,7 +112,10 @@ class _AppbarState extends State<Appbar> {
     );
     if (widget.style == AppbarStyle.shadow) {
       return Material(
-        color: context.colorScheme.surface,
+        color:
+            widget.backgroundColor ??
+            Theme.of(context).appBarTheme.backgroundColor ??
+            context.colorScheme.surface,
         elevation: _scrolledUnder ? 2 : 0,
         child: content,
       );
@@ -221,7 +225,9 @@ class _MySliverAppBarDelegate extends SliverPersistentHeaderDelegate {
         child: BlurEffect(
           blur: 15,
           child: Material(
-            color: context.colorScheme.surface.toOpacity(0.86),
+            color:
+                Theme.of(context).appBarTheme.backgroundColor ??
+                context.colorScheme.surface.toOpacity(0.86),
             elevation: 0,
             borderRadius: BorderRadius.circular(radius),
             child: body,
@@ -231,7 +237,9 @@ class _MySliverAppBarDelegate extends SliverPersistentHeaderDelegate {
     } else {
       return SizedBox.expand(
         child: Material(
-          color: context.colorScheme.surface,
+          color:
+              Theme.of(context).appBarTheme.backgroundColor ??
+              context.colorScheme.surface,
           elevation: shrinkOffset == 0 ? 0 : 2,
           borderRadius: BorderRadius.circular(radius),
           child: body,
@@ -264,6 +272,7 @@ class AppTabBar extends StatefulWidget {
     this.controller,
     required this.tabs,
     this.actionButton,
+    this.trailing,
     this.withUnderLine = true,
   });
 
@@ -273,6 +282,9 @@ class AppTabBar extends StatefulWidget {
 
   final Widget? actionButton;
 
+  /// A fixed action shown after the horizontally scrollable tabs.
+  final Widget? trailing;
+
   final bool withUnderLine;
 
   @override
@@ -281,8 +293,6 @@ class AppTabBar extends StatefulWidget {
 
 class _AppTabBarState extends State<AppTabBar> {
   late TabController _controller;
-
-  late List<GlobalKey> keys;
 
   static const _kTabHeight = 48.0;
 
@@ -300,13 +310,9 @@ class _AppTabBarState extends State<AppTabBar> {
 
   var tabBarKey = GlobalKey();
 
-  var offsets = <double>[];
+  var scrollViewportKey = GlobalKey();
 
-  @override
-  void initState() {
-    keys = widget.tabs.map((e) => GlobalKey()).toList();
-    super.initState();
-  }
+  var offsets = <double>[];
 
   @override
   void dispose() {
@@ -379,7 +385,7 @@ class _AppTabBarState extends State<AppTabBar> {
   }
 
   Widget buildTabBar(BuildContext context, Widget? _) {
-    var child = SmoothScrollProvider(
+    var scrollable = SmoothScrollProvider(
       controller: scrollController,
       builder: (context, controller, physics) {
         return SingleChildScrollView(
@@ -401,6 +407,31 @@ class _AppTabBarState extends State<AppTabBar> {
         );
       },
     );
+    Widget child;
+    if (widget.trailing == null) {
+      child = SizedBox(
+        key: scrollViewportKey,
+        width: double.infinity,
+        child: scrollable,
+      );
+    } else {
+      child = Row(
+        children: [
+          Expanded(key: scrollViewportKey, child: scrollable),
+          Container(
+            decoration: BoxDecoration(
+              border: Border(
+                left: BorderSide(
+                  color: context.colorScheme.outlineVariant,
+                  width: 0.6,
+                ),
+              ),
+            ),
+            child: widget.trailing,
+          ),
+        ],
+      );
+    }
     return Container(
       key: tabBarKey,
       height: _kTabHeight,
@@ -446,7 +477,8 @@ class _AppTabBarState extends State<AppTabBar> {
         !scrollController.hasClients) {
       return;
     }
-    final tabBarContext = tabBarKey.currentContext;
+    final tabBarContext =
+        scrollViewportKey.currentContext ?? tabBarKey.currentContext;
     final renderObject = tabBarContext?.findRenderObject();
     if (renderObject is! RenderBox || !renderObject.hasSize) {
       return;
@@ -480,22 +512,247 @@ class _AppTabBarState extends State<AppTabBar> {
     return InkWell(
       onTap: () => onTabClicked(i),
       borderRadius: BorderRadius.circular(tabRadius),
-      child: KeyedSubtree(
-        key: keys[i],
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: DefaultTextStyle(
-            style: DefaultTextStyle.of(context).style.copyWith(
-              color: i == _controller.animation?.value.round()
-                  ? context.colorScheme.primary
-                  : context.colorScheme.onSurface,
-              fontWeight: FontWeight.w500,
-            ),
-            child: widget.tabs[i],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: DefaultTextStyle(
+          style: DefaultTextStyle.of(context).style.copyWith(
+            color: i == _controller.animation?.value.round()
+                ? context.colorScheme.primary
+                : context.colorScheme.onSurface,
+            fontWeight: FontWeight.w500,
           ),
+          child: widget.tabs[i],
         ),
       ),
     ).padding(tabPadding);
+  }
+}
+
+class TabPageSelectorItem {
+  const TabPageSelectorItem({
+    required this.label,
+    this.subtitle,
+    this.searchTerms = '',
+  });
+
+  final String label;
+
+  final String? subtitle;
+
+  final String searchTerms;
+}
+
+class TabPageSelectorButton extends StatelessWidget {
+  const TabPageSelectorButton({
+    super.key,
+    required this.controller,
+    required this.items,
+    this.onManage,
+  });
+
+  final TabController controller;
+
+  final List<TabPageSelectorItem> items;
+
+  final VoidCallback? onManage;
+
+  Future<void> _openSelector(BuildContext context) async {
+    if (items.isEmpty) {
+      return;
+    }
+    var selectedIndex = controller.index;
+    if (selectedIndex < 0 || selectedIndex >= items.length) {
+      selectedIndex = 0;
+    }
+    final result = await showPopUpWidget<Object?>(
+      context,
+      _TabPageSelectorPanel(
+        items: items,
+        selectedIndex: selectedIndex,
+        canManage: onManage != null,
+      ),
+    );
+    if (!context.mounted) {
+      return;
+    }
+    if (result is int && result >= 0 && result < controller.length) {
+      controller.animateTo(result);
+    } else if (result == _TabPageSelectorAction.manage) {
+      onManage?.call();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox.square(
+      dimension: _AppTabBarState._kTabHeight,
+      child: IconButton(
+        tooltip: 'Select Source'.tl,
+        icon: const Icon(Icons.format_list_bulleted_rounded),
+        onPressed: items.isEmpty ? null : () => _openSelector(context),
+      ),
+    );
+  }
+}
+
+enum _TabPageSelectorAction { manage }
+
+class _TabPageSelectorPanel extends StatefulWidget {
+  const _TabPageSelectorPanel({
+    required this.items,
+    required this.selectedIndex,
+    required this.canManage,
+  });
+
+  final List<TabPageSelectorItem> items;
+
+  final int selectedIndex;
+
+  final bool canManage;
+
+  @override
+  State<_TabPageSelectorPanel> createState() => _TabPageSelectorPanelState();
+}
+
+class _TabPageSelectorPanelState extends State<_TabPageSelectorPanel> {
+  static const _itemExtent = 64.0;
+
+  late final TextEditingController searchController;
+
+  late final ScrollController scrollController;
+
+  var query = '';
+
+  @override
+  void initState() {
+    super.initState();
+    searchController = TextEditingController();
+    final initialOffset = widget.selectedIndex * _itemExtent - _itemExtent;
+    scrollController = ScrollController(
+      initialScrollOffset: initialOffset > 0 ? initialOffset : 0,
+    );
+  }
+
+  @override
+  void dispose() {
+    searchController.dispose();
+    scrollController.dispose();
+    super.dispose();
+  }
+
+  List<int> get filteredIndexes {
+    final normalizedQuery = query.trim().toLowerCase();
+    if (normalizedQuery.isEmpty) {
+      return List.generate(widget.items.length, (index) => index);
+    }
+    return List.generate(widget.items.length, (index) => index).where((index) {
+      final item = widget.items[index];
+      return item.label.toLowerCase().contains(normalizedQuery) ||
+          (item.subtitle?.toLowerCase().contains(normalizedQuery) ?? false) ||
+          item.searchTerms.toLowerCase().contains(normalizedQuery);
+    }).toList();
+  }
+
+  void updateQuery(String value) {
+    setState(() {
+      query = value;
+    });
+    if (scrollController.hasClients) {
+      scrollController.jumpTo(0);
+    }
+  }
+
+  void closeWith(Object result) {
+    Navigator.of(context, rootNavigator: true).pop(result);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final indexes = filteredIndexes;
+    return PopUpWidgetScaffold(
+      title: 'Select Source'.tl,
+      tailing: [
+        if (widget.canManage)
+          TextButton.icon(
+            icon: const Icon(Icons.tune_rounded),
+            label: Text('Manage'.tl),
+            onPressed: () => closeWith(_TabPageSelectorAction.manage),
+          ),
+      ],
+      body: Material(
+        color: context.colorScheme.surface,
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+              child: AppSearchField(
+                controller: searchController,
+                hintText: 'Search Sources'.tl,
+                autofocus: true,
+                onChanged: updateQuery,
+              ),
+            ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                '${'Enabled'.tl} ${widget.items.length}',
+                style: ts.s12.withColor(context.colorScheme.onSurfaceVariant),
+              ).paddingHorizontal(16).paddingVertical(6),
+            ),
+            Expanded(
+              child: ClipRect(
+                child: indexes.isEmpty
+                    ? Center(
+                        child: Text(
+                          'No matching items'.tl,
+                          style: ts.withColor(
+                            context.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      )
+                    : ListView.builder(
+                        controller: scrollController,
+                        itemExtent: _itemExtent,
+                        padding: const EdgeInsets.fromLTRB(8, 0, 8, 12),
+                        itemCount: indexes.length,
+                        itemBuilder: (context, visibleIndex) {
+                          final index = indexes[visibleIndex];
+                          final item = widget.items[index];
+                          final selected = index == widget.selectedIndex;
+                          return ListTile(
+                            selected: selected,
+                            selectedTileColor:
+                                context.colorScheme.secondaryContainer,
+                            selectedColor:
+                                context.colorScheme.onSecondaryContainer,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            title: Text(
+                              item.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: item.subtitle == null
+                                ? null
+                                : Text(
+                                    item.subtitle!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                            trailing: selected
+                                ? const Icon(Icons.check_rounded)
+                                : null,
+                            onTap: () => closeWith(index),
+                          );
+                        },
+                      ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 

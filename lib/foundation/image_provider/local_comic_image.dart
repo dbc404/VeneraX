@@ -3,8 +3,22 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/utils/io.dart';
+import 'package:venera/utils/local_comic_scanner.dart';
 import 'base_image_provider.dart';
 import 'local_comic_image.dart' as image_provider;
+
+bool isRepairedComicCover(String cover) =>
+    RegExp(r'^\.redownload-\d+[/\\]cover\.[a-zA-Z0-9]+$').hasMatch(cover);
+
+bool isRelativeComicCover(String cover) {
+  final uri = Uri.tryParse(cover);
+  return cover.isNotEmpty &&
+      uri != null &&
+      !uri.hasScheme &&
+      !uri.hasAuthority &&
+      !cover.startsWith('/') &&
+      !cover.startsWith('\\');
+}
 
 class LocalComicImageProvider
     extends BaseImageProvider<image_provider.LocalComicImageProvider> {
@@ -34,22 +48,18 @@ class LocalComicImageProvider
       }
       Directory? firstDir;
       await for (var entity in dir.list()) {
-        if(entity is File) {
-          if(["jpg", "jpeg", "png", "webp", "gif", "jpe", "jpeg"].contains(entity.extension)) {
-            file = entity;
-            break;
-          }
-        } else if(entity is Directory) {
+        if (entity is File && isLocalComicImage(entity)) {
+          file = entity;
+          break;
+        } else if (entity is Directory) {
           firstDir ??= entity;
         }
       }
       if(file == null && firstDir != null) {
         await for (var entity in firstDir.list()) {
-          if(entity is File) {
-            if(["jpg", "jpeg", "png", "webp", "gif", "jpe", "jpeg"].contains(entity.extension)) {
-              file = entity;
-              break;
-            }
+          if (entity is File && isLocalComicImage(entity)) {
+            file = entity;
+            break;
           }
         }
       }

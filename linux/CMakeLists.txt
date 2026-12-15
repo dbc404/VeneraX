@@ -61,6 +61,7 @@ add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 #
 # Any new source files that you add to the application should be added here.
 add_executable(${BINARY_NAME}
+  "crash_record.cc"
   "main.cc"
   "my_application.cc"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
@@ -87,6 +88,10 @@ set_target_properties(${BINARY_NAME}
 )
 
 
+# Plugin libraries are copied into lib/ as plain files, so their RUNPATH is
+# never rewritten for the bundle. Let them find sibling libraries in lib/.
+set(CMAKE_BUILD_RPATH "$ORIGIN")
+
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
 include(flutter/generated_plugins.cmake)
@@ -108,6 +113,8 @@ install(CODE "
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}/lib")
 
+add_subdirectory("../native/ocr" "ocr")
+
 install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
@@ -118,9 +125,29 @@ install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
 foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})
-  install(FILES "${bundled_library}"
-    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    COMPONENT Runtime)
+  if(IS_SYMLINK "${bundled_library}")
+    # Prebuilt libs ship as lib.so -> lib.so.1 -> lib.so.1.x. Install the real
+    # file once, under the last link name (the soname): copying the first link
+    # leaves it dangling, and packagers that flatten links would ship every
+    # name as a full copy.
+    set(lib_name "")
+    set(lib_path "${bundled_library}")
+    while(IS_SYMLINK "${lib_path}")
+      get_filename_component(lib_name "${lib_path}" NAME)
+      get_filename_component(lib_dir "${lib_path}" DIRECTORY)
+      file(READ_SYMLINK "${lib_path}" lib_path)
+      if(NOT IS_ABSOLUTE "${lib_path}")
+        set(lib_path "${lib_dir}/${lib_path}")
+      endif()
+    endwhile()
+    install(FILES "${lib_path}" RENAME "${lib_name}"
+      DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+      COMPONENT Runtime)
+  else()
+    install(FILES "${bundled_library}"
+      DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+      COMPONENT Runtime)
+  endif()
 endforeach(bundled_library)
 
 # Copy the native assets provided by the build.dart from all packages.

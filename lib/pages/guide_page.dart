@@ -1,6 +1,7 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/guide_document.dart';
@@ -16,7 +17,7 @@ export 'package:venera/foundation/guide_document.dart' show GuideAnchor;
 ///
 /// [anchor] scrolls to a section on open, so a feature's own screen can link
 /// straight into its part of the guide.
-class GuidePage extends StatefulWidget {
+class GuidePage extends StatelessWidget {
   const GuidePage({super.key, this.anchor, this.assetPath, this.title});
 
   final GuideAnchor? anchor;
@@ -43,10 +44,38 @@ class GuidePage extends StatefulWidget {
   }
 
   @override
-  State<GuidePage> createState() => _GuidePageState();
+  Widget build(BuildContext context) {
+    final path =
+        assetPath ??
+        (App.locale.languageCode == 'zh'
+            ? 'doc/guide.zh.md'
+            : 'doc/guide.en.md');
+    return Scaffold(
+      appBar: Appbar(title: Text(title ?? 'Guide'.tl)),
+      body: GuideDocumentView(assetPath: path, anchor: anchor),
+    );
+  }
 }
 
-class _GuidePageState extends State<GuidePage> {
+/// A bundled document with selectable text, localized links and section jumps.
+class GuideDocumentView extends StatefulWidget {
+  GuideDocumentView({
+    required this.assetPath,
+    this.anchor,
+    this.parse = parseGuideMarkdown,
+    this.errorText,
+  }) : super(key: ValueKey(assetPath));
+
+  final String assetPath;
+  final GuideAnchor? anchor;
+  final List<GuideBlock> Function(String) parse;
+  final String? errorText;
+
+  @override
+  State<GuideDocumentView> createState() => _GuideDocumentViewState();
+}
+
+class _GuideDocumentViewState extends State<GuideDocumentView> {
   List<GuideBlock>? blocks;
 
   bool failed = false;
@@ -57,9 +86,16 @@ class _GuidePageState extends State<GuidePage> {
   /// Keys of every heading by its text, so a contents entry can scroll to it.
   final _headingKeys = <String, GlobalKey>{};
 
-  /// One recognizer per contents entry, kept for the page's lifetime: a
-  /// recognizer built inline would leak on every rebuild.
-  final _linkRecognizers = <String, TapGestureRecognizer>{};
+  /// Keep separate keys when headings share the same text.
+  final _headingBlockKeys = <GuideBlock, GlobalKey>{};
+
+  final _linkRecognizers = <(String, String), TapGestureRecognizer>{};
+  static const _documentNames = {
+    'guide.zh.md',
+    'guide.en.md',
+    'model-notices.zh.md',
+    'model-notices.en.md',
+  };
 
   @override
   void initState() {
@@ -75,20 +111,10 @@ class _GuidePageState extends State<GuidePage> {
     super.dispose();
   }
 
-  /// Chinese locales read the Chinese guide; everything else falls back to
-  /// English. An explicit [GuidePage.assetPath] overrides both.
-  String _assetPath() {
-    var override = widget.assetPath;
-    if (override != null) return override;
-    return App.locale.languageCode == 'zh'
-        ? 'doc/guide.zh.md'
-        : 'doc/guide.en.md';
-  }
-
   void _load() async {
     try {
-      var text = await rootBundle.loadString(_assetPath());
-      var parsed = parseGuideMarkdown(text);
+      var text = await rootBundle.loadString(widget.assetPath);
+      var parsed = widget.parse(text);
       if (!mounted) return;
       setState(() {
         blocks = parsed;
@@ -100,8 +126,9 @@ class _GuidePageState extends State<GuidePage> {
           if (_isHeading(block)) {
             // Shared with the anchor key when a heading has both, so one
             // element never carries two GlobalKeys.
-            _headingKeys[_localize(block.text)] =
-                id == null ? GlobalKey() : _anchorKeys[id]!;
+            var key = id == null ? GlobalKey() : _anchorKeys[id]!;
+            _headingBlockKeys[block] = key;
+            _headingKeys[_localize(block.text)] = key;
           }
         }
       });
@@ -139,15 +166,10 @@ class _GuidePageState extends State<GuidePage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: Appbar(title: Text(widget.title ?? "Guide".tl)),
-      body: _buildBody(),
-    );
-  }
-
-  Widget _buildBody() {
-    if (failed) {
-      return Center(child: Text("Failed to load the guide".tl));
+    if (failed || blocks?.isEmpty == true) {
+      return Center(
+        child: Text(widget.errorText ?? 'Failed to load the guide'.tl),
+      );
     }
     var content = blocks;
     if (content == null) {
@@ -175,7 +197,7 @@ class _GuidePageState extends State<GuidePage> {
   }
 
   Widget _buildBlock(GuideBlock block) {
-    var key = block.anchor == null ? null : _anchorKeys[block.anchor];
+    var key = _headingBlockKeys[block];
     return switch (block.type) {
       GuideBlockType.heading1 => _buildHeading(block, key, ts.bold.s24, 20, 8),
       GuideBlockType.heading2 => _buildSectionHeading(block, key),
@@ -311,7 +333,8 @@ class _GuidePageState extends State<GuidePage> {
                   GuideSpanStyle.bold => base.bold,
                   GuideSpanStyle.code => base.copyWith(
                     fontFamily: 'monospace',
-                    backgroundColor: context.colorScheme.surfaceContainerHighest,
+                    backgroundColor:
+                        context.colorScheme.surfaceContainerHighest,
                   ),
                   _ => base,
                 },
@@ -323,22 +346,45 @@ class _GuidePageState extends State<GuidePage> {
   }
 
   InlineSpan _buildLinkSpan(GuideSpan span, TextStyle base) {
-    var label = _localize(span.text);
-    var target = _headingKeys[label];
-    // An entry pointing at a heading that no longer exists stays readable as
-    // plain text instead of becoming a dead tap.
-    if (target == null) {
-      return TextSpan(text: label, style: base);
+    final label = _localize(span.text);
+    final destination = span.destination!;
+    final VoidCallback onTap;
+    if (destination.startsWith('#')) {
+      // GitHub generates localized heading slugs, so also match the visible label.
+      final key = _anchorKeys[destination.substring(1)] ?? _headingKeys[label];
+      if (key == null) return TextSpan(text: label, style: base);
+      onTap = () => _scrollTo(key);
+    } else if (_documentNames.contains(destination)) {
+      onTap = () => GuidePage.openDocument(
+        context,
+        assetPath: 'doc/$destination',
+        title: label,
+      );
+    } else {
+      final uri = Uri.tryParse(destination);
+      if (uri == null || !uri.isScheme('https') || uri.host.isEmpty) {
+        return TextSpan(text: label, style: base);
+      }
+      onTap = () => _openSource(uri);
     }
-    var recognizer = _linkRecognizers.putIfAbsent(
+    var recognizer = _linkRecognizers.putIfAbsent((
+      destination,
       label,
-      () => TapGestureRecognizer()..onTap = () => _scrollTo(target),
-    );
+    ), () => TapGestureRecognizer()..onTap = onTap);
     return TextSpan(
       text: label,
       style: base.copyWith(color: context.colorScheme.primary),
       recognizer: recognizer,
     );
+  }
+
+  Future<void> _openSource(Uri uri) async {
+    try {
+      if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
+    } on Exception {
+      // The platform could not open a browser.
+    }
+    if (mounted) context.showMessage(message: '${"Failed".tl} · ${uri.host}');
   }
 
   /// The Chinese guide is written in Simplified Chinese; a Traditional Chinese

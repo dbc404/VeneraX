@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:sqlite3/common.dart';
 import 'package:venera/foundation/appdata.dart';
+import 'package:venera/foundation/follow_update_scope.dart';
 import 'package:venera/foundation/image_provider/local_favorite_image.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/foundation/log.dart';
@@ -16,7 +17,11 @@ import 'app.dart';
 import 'comic_source/comic_source.dart';
 import 'comic_state_repository.dart';
 import 'comic_type.dart';
+import 'chapter_follow_state.dart';
+import 'favorite_folder_tree.dart';
 import 'favorites_meta.dart';
+
+export 'favorite_folder_tree.dart';
 
 String _getTimeString(DateTime time) {
   return time.toIso8601String().replaceFirst("T", " ").substring(0, 19);
@@ -35,6 +40,20 @@ class FavoriteItem implements Comic {
   String? lastUpdateTime;
   bool? hasNewUpdate;
   int? lastCheckTime;
+  int? flagUpdateTime;
+  String? followState;
+  int? lastUpdateEvent;
+
+  String? get updateMarker => lastUpdateEvent?.toString();
+
+  void copyFollowState(FavoriteItem item) {
+    lastUpdateTime = item.lastUpdateTime;
+    hasNewUpdate = item.hasNewUpdate;
+    lastCheckTime = item.lastCheckTime;
+    flagUpdateTime = item.flagUpdateTime;
+    followState = item.followState;
+    lastUpdateEvent = item.lastUpdateEvent;
+  }
 
   /// Author list parsed from raw tags. Empty if unknown.
   List<String> authors;
@@ -79,6 +98,18 @@ class FavoriteItem implements Comic {
       updateTimeMeta = _safeReadString(row, "update_time_meta"),
       extraMeta = _safeDecodeJsonMap(row, "extra_meta") {
     tags.remove("");
+    lastUpdateTime = _safeReadString(row, 'last_update_time');
+    hasNewUpdate = row.keys.contains('has_new_update')
+        ? row['has_new_update'] == 1
+        : null;
+    lastCheckTime = int.tryParse(_safeReadString(row, 'last_check_time') ?? '');
+    flagUpdateTime = int.tryParse(
+      _safeReadString(row, 'flag_update_time') ?? '',
+    );
+    followState = _safeReadString(row, 'follow_state');
+    lastUpdateEvent = int.tryParse(
+      _safeReadString(row, 'last_update_event') ?? '',
+    );
   }
 
   static List<String> _parseTagsColumn(Object? value) {
@@ -128,6 +159,11 @@ class FavoriteItem implements Comic {
 
   @override
   int get hashCode => id.hashCode ^ type.hashCode;
+
+  /// Identity of a comic across folders: the store keys every folder table by
+  /// (id, type), so that pair is what "the same comic" means when the
+  /// follow-update scope covers several folders (#263).
+  String get identityKey => '${type.value} $id';
 
   @override
   String toString() {
@@ -189,6 +225,9 @@ class FavoriteItem implements Comic {
       if (lastUpdateTime != null) "lastUpdateTime": lastUpdateTime,
       if (hasNewUpdate != null) "hasNewUpdate": hasNewUpdate,
       if (lastCheckTime != null) "lastCheckTime": lastCheckTime,
+      if (flagUpdateTime != null) 'flagUpdateTime': flagUpdateTime,
+      if (followState != null) 'followState': followState,
+      if (lastUpdateEvent != null) 'lastUpdateEvent': lastUpdateEvent,
     };
   }
 
@@ -213,7 +252,8 @@ class FavoriteItem implements Comic {
           : null,
     );
     favorite.lastUpdateTime =
-        json["lastUpdateTime"]?.toString() ?? json["last_update_time"]?.toString();
+        json["lastUpdateTime"]?.toString() ??
+        json["last_update_time"]?.toString();
     final hasNewUpdate = json["hasNewUpdate"] ?? json["has_new_update"];
     if (hasNewUpdate is bool) {
       favorite.hasNewUpdate = hasNewUpdate;
@@ -224,6 +264,9 @@ class FavoriteItem implements Comic {
     if (lastCheckTime is num) {
       favorite.lastCheckTime = lastCheckTime.toInt();
     }
+    favorite.flagUpdateTime = (json['flagUpdateTime'] as num?)?.toInt();
+    favorite.followState = json['followState'] as String?;
+    favorite.lastUpdateEvent = (json['lastUpdateEvent'] as num?)?.toInt();
     return favorite;
   }
 }
@@ -243,33 +286,47 @@ class FavoriteItemWithFolderInfo extends FavoriteItem {
         status: item.status,
         updateTimeMeta: item.updateTimeMeta,
         extraMeta: item.extraMeta,
-      );
+      ) {
+    copyFollowState(item);
+  }
 }
 
 class FavoriteItemWithUpdateInfo extends FavoriteItem {
   String? updateTime;
+  final int? lastFailedCheckTime;
 
   DateTime? get lastCheckDateTime => lastCheckTime == null
       ? null
       : DateTime.fromMillisecondsSinceEpoch(lastCheckTime!);
 
+  /// Failed requests affect scheduling, but never the successful sync baseline.
+  DateTime? get lastAttemptDateTime {
+    final failed = lastFailedCheckTime;
+    if (failed != null && (lastCheckTime == null || failed > lastCheckTime!)) {
+      return DateTime.fromMillisecondsSinceEpoch(failed);
+    }
+    return lastCheckDateTime;
+  }
+
   FavoriteItemWithUpdateInfo(
     FavoriteItem item,
     this.updateTime,
     bool hasNewUpdate,
-    int? lastCheckTime,
-  ) : super(
-        id: item.id,
-        name: item.name,
-        coverPath: item.coverPath,
-        author: item.author,
-        type: item.type,
-        tags: item.tags,
-        authors: item.authors,
-        status: item.status,
-        updateTimeMeta: item.updateTimeMeta,
-        extraMeta: item.extraMeta,
-      ) {
+    int? lastCheckTime, [
+    this.lastFailedCheckTime,
+  ]) : super(
+         id: item.id,
+         name: item.name,
+         coverPath: item.coverPath,
+         author: item.author,
+         type: item.type,
+         tags: item.tags,
+         authors: item.authors,
+         status: item.status,
+         updateTimeMeta: item.updateTimeMeta,
+         extraMeta: item.extraMeta,
+       ) {
+    copyFollowState(item);
     lastUpdateTime = updateTime;
     this.hasNewUpdate = hasNewUpdate;
     this.lastCheckTime = lastCheckTime;
@@ -310,6 +367,8 @@ typedef FollowUpdateInfoRow = ({
   // before this column existed. Lets the merge arbitrate the flag across devices
   // by recency instead of an OR that can never clear a read comic's mark.
   int? flagUpdateTime,
+  String? followState,
+  int? lastUpdateEvent,
 });
 
 /// Folder name -> rows carrying follow-update bookkeeping.
@@ -330,12 +389,33 @@ class LocalFavoritesManager with ChangeNotifier {
     'sqlite_sequence',
   };
 
+  /// Folder nesting (child → parent). Not in [_nonFavoriteTables]: a folder
+  /// some old version let the user name "folder_tree" must stay visible, so
+  /// the table is told apart by its columns and nesting is turned off when the
+  /// name is taken.
+  static const _folderTreeTable = 'folder_tree';
+
+  /// Names a new folder can't take.
+  static bool isReservedFolderName(String name) {
+    final lower = name.toLowerCase();
+    return lower.startsWith('sqlite_') ||
+        lower == _folderTreeTable ||
+        _nonFavoriteTables.contains(lower);
+  }
+
   late CommonDatabase _db;
   late String _dbPath;
 
   bool isInitialized = false;
 
   late Map<String, int> counts;
+
+  bool _folderTreeUsable = false;
+
+  /// False only when an old folder occupies the layout table's name.
+  bool get supportsFolderNesting => _folderTreeUsable;
+
+  FavoriteFolderTree? _folderTree;
 
   var _hashedIds = <int, int>{};
 
@@ -349,33 +429,25 @@ class LocalFavoritesManager with ChangeNotifier {
 
   Future<void> init() async {
     counts = {};
+    _folderTree = null;
     _dbPath = "${App.dataPath}/local_favorite.db";
     _db = DatabaseGateway.instance.openManaged(_dbPath);
-    _db.execute("""
-      create table if not exists folder_order (
-        folder_name text primary key,
-        order_value int
-      );
-    """);
-    _db.execute("""
-      create table if not exists folder_sync (
-        folder_name text primary key,
-        source_key text,
-        source_folder text
-      );
-    """);
+    _ensureBookkeepingTables();
     await appdata.ensureInit();
     var folderNames = _getFolderNamesWithDB();
     for (var folder in folderNames) {
       _ensureFavoriteFolderSchema(folder);
     }
-    // Make sure the follow updates folder is ready
-    var followUpdateFolder = appdata.settings['followUpdatesFolder'];
-    if (followUpdateFolder is String &&
-        folderNames.contains(followUpdateFolder)) {
-      prepareTableForFollowUpdates(followUpdateFolder, false);
-    } else {
-      appdata.settings['followUpdatesFolder'] = null;
+    // Make sure every followed folder carries the update columns. A folder in
+    // the scope that no longer exists is simply skipped — the scope filters
+    // against the live folder list on read, so nothing has to be unconfigured
+    // here (which, with "all folders" on, would have no folder to point at).
+    for (var folder in FollowUpdateScope.resolveFolders(
+      allFolders: FollowUpdateScope.allFolders,
+      selected: FollowUpdateScope.selected,
+      existing: folderNames,
+    )) {
+      prepareTableForFollowUpdates(folder, false);
     }
     isInitialized = true;
     initCounts();
@@ -385,6 +457,7 @@ class LocalFavoritesManager with ChangeNotifier {
     for (var folder in folderNames) {
       counts[folder] = count(folder);
     }
+    if (App.isBackgroundTask) return;
     _initHashedIds(folderNames, _dbPath).then((value) {
       _hashedIds = value;
       notifyListeners();
@@ -397,20 +470,50 @@ class LocalFavoritesManager with ChangeNotifier {
   /// background-isolate reader can hold the old file during the swap.
   /// Callers wanting the #106 semantics must snapshot/merge follow-update
   /// bookkeeping around this call ([snapshotUpdateInfo] / [mergeUpdateInfo]).
+  ///
+  /// A backup from a version without nesting has no layout table; importing
+  /// it keeps this device's nesting for the folders it still has, rather than
+  /// flattening every folder.
   Future<void> restoreFrom(String sourcePath) async {
     if (!isInitialized) {
       throw StateError(
         "LocalFavoritesManager is not initialized; cannot restore",
       );
     }
+    final localLinks = _readFolderLinks();
     DatabaseGateway.instance.closeManaged(_dbPath);
     try {
       restoreDatabaseFiles({_dbPath: sourcePath});
     } finally {
       _db = DatabaseGateway.instance.openManaged(_dbPath);
+      _folderTree = null;
     }
+    final importedHasLayout = _isFolderTreeTable();
     // Re-run the schema upkeep init() performs: the imported file may come
     // from an older version or lack the bookkeeping tables entirely.
+    _ensureBookkeepingTables();
+    var names = _getFolderNamesWithDB();
+    if (!importedHasLayout) {
+      _restoreFolderLinks(localLinks, names.toSet());
+    }
+    for (var folder in names) {
+      _ensureFavoriteFolderSchema(folder);
+    }
+    // A followed folder missing from the backup does NOT clear the scope: it is
+    // device-local, and a foreign backup must not wipe this device's choice.
+    for (var folder in FollowUpdateScope.resolveFolders(
+      allFolders: FollowUpdateScope.allFolders,
+      selected: FollowUpdateScope.selected,
+      existing: names,
+    )) {
+      prepareTableForFollowUpdates(folder, false);
+    }
+    counts = {};
+    initCounts();
+    notifyListeners();
+  }
+
+  void _ensureBookkeepingTables() {
     _db.execute("""
       create table if not exists folder_order (
         folder_name text primary key,
@@ -424,20 +527,69 @@ class LocalFavoritesManager with ChangeNotifier {
         source_folder text
       );
     """);
-    var names = _getFolderNamesWithDB();
-    for (var folder in names) {
-      _ensureFavoriteFolderSchema(folder);
+    _db.execute("""
+      create table if not exists $_folderTreeTable (
+        folder_name text primary key,
+        parent text
+      );
+    """);
+    _folderTreeUsable = _isFolderTreeTable();
+  }
+
+  bool _isFolderTreeTable() =>
+      _columnsOf(_db, _folderTreeTable).containsAll({'folder_name', 'parent'});
+
+  /// Child → parent links as stored; resolving them is [FavoriteFolderTree]'s
+  /// job.
+  Map<String, String> _readFolderLinks() {
+    if (!_folderTreeUsable) return {};
+    var links = <String, String>{};
+    for (var row in _db.select(
+      "select folder_name, parent from $_folderTreeTable;",
+    )) {
+      var folder = row['folder_name'];
+      var parent = row['parent'];
+      if (folder is String && parent is String) {
+        links[folder] = parent;
+      }
     }
-    // Unlike init(), a follow folder missing from the backup does NOT
-    // unconfigure the setting: it is device-local, and a foreign backup must
-    // not wipe this device's choice.
-    var followUpdateFolder = appdata.settings['followUpdatesFolder'];
-    if (followUpdateFolder is String && names.contains(followUpdateFolder)) {
-      prepareTableForFollowUpdates(followUpdateFolder, false);
+    return links;
+  }
+
+  /// Puts back the links whose folder and parent both survived an import.
+  void _restoreFolderLinks(Map<String, String> links, Set<String> folders) {
+    if (!_folderTreeUsable || links.isEmpty) return;
+    _db.execute("BEGIN TRANSACTION");
+    try {
+      for (var e in links.entries) {
+        if (folders.contains(e.key) && folders.contains(e.value)) {
+          _db.execute(
+            "insert or replace into $_folderTreeTable (folder_name, parent) "
+            "values (?, ?);",
+            [e.key, e.value],
+          );
+        }
+      }
+    } catch (e) {
+      // Losing the links only flattens the folders; the import itself stands.
+      Log.error("Restore Folder Layout", e.toString());
+      _db.execute("ROLLBACK");
+      return;
     }
-    counts = {};
-    initCounts();
-    notifyListeners();
+    _db.execute("COMMIT");
+  }
+
+  /// Rewrites folder_order as the pre-order of [children], so versions
+  /// without nesting list every folder right after its parent.
+  void _writeFolderOrder(Map<String?, List<String>> children) {
+    final ordered = FavoriteFolderTree.flatten(children);
+    for (var i = 0; i < ordered.length; i++) {
+      _db.execute(
+        "insert or replace into folder_order (folder_name, order_value) "
+        "values (?, ?);",
+        [ordered[i], i],
+      );
+    }
   }
 
   void refreshHashedIds() {
@@ -474,9 +626,16 @@ class LocalFavoritesManager with ChangeNotifier {
   ) {
     var hashedIds = <int, int>{};
     for (var folder in folders) {
-      var rows = db.select("""
-        select id, type from "$folder";
-      """);
+      ResultSet rows;
+      try {
+        rows = db.select("""
+          select id, type from "$folder";
+        """);
+      } on SqliteException {
+        // Deleted or renamed after this read was queued, possibly while it
+        // runs; the refresh that change triggers covers it.
+        continue;
+      }
       for (var row in rows) {
         var id = row["id"] as String;
         var type = row["type"] as int;
@@ -573,7 +732,7 @@ class LocalFavoritesManager with ChangeNotifier {
         comic.name,
         comic.author,
         comic.type.value,
-        comic.tags.join(","),
+        jsonEncode(comic.tags),
         comic.coverPath,
         comic.time,
         translatedTags,
@@ -587,7 +746,12 @@ class LocalFavoritesManager with ChangeNotifier {
     final lastUpdateTime = comic.lastUpdateTime ?? updateTime;
     final hasNewUpdate = comic.hasNewUpdate;
     final lastCheckTime = comic.lastCheckTime;
-    if (lastUpdateTime != null || hasNewUpdate != null || lastCheckTime != null) {
+    if (lastUpdateTime != null ||
+        hasNewUpdate != null ||
+        lastCheckTime != null ||
+        comic.followState != null ||
+        comic.lastUpdateEvent != null ||
+        comic.flagUpdateTime != null) {
       prepareTableForFollowUpdates(folder, false);
       final updates = <String>[];
       final args = <Object?>[];
@@ -602,6 +766,16 @@ class LocalFavoritesManager with ChangeNotifier {
       if (lastCheckTime != null) {
         updates.add('last_check_time = ?');
         args.add(lastCheckTime);
+      }
+      for (final entry in {
+        'follow_state': comic.followState,
+        'last_update_event': comic.lastUpdateEvent,
+        'flag_update_time': comic.flagUpdateTime,
+      }.entries) {
+        if (entry.value != null) {
+          updates.add('${entry.key} = ?');
+          args.add(entry.value);
+        }
       }
       _db.execute(
         """
@@ -619,6 +793,12 @@ class LocalFavoritesManager with ChangeNotifier {
 
   void _ensureFavoriteFolderSchema(String folder) {
     var columns = _tableColumns(folder);
+    // A restored task can still reference a previously followed folder.
+    if (columns.contains('last_check_time') &&
+        (!columns.contains('last_update_event') ||
+            !columns.contains('last_failed_check_time'))) {
+      _ensureUpdateColumns(_db, folder);
+    }
     if (!columns.contains('type')) {
       _db.execute("""
         alter table "$folder"
@@ -697,9 +877,7 @@ class LocalFavoritesManager with ChangeNotifier {
   /// prefix and write the buckets into the new dedicated columns. Idempotent
   /// — only run when at least one new column is missing.
   void _backfillFavoriteMetaColumns(String folder) {
-    final rows = _db.select(
-      """select id, type, tags from "$folder";""",
-    );
+    final rows = _db.select("""select id, type, tags from "$folder";""");
     for (final row in rows) {
       final raw = (row['tags'] as String?)?.split(',') ?? const <String>[];
       final buckets = splitFavoriteTags(raw);
@@ -748,16 +926,75 @@ class LocalFavoritesManager with ChangeNotifier {
     return folders;
   }
 
-  void updateOrder(List<String> folders) {
-    for (int i = 0; i < folders.length; i++) {
-      _db.execute(
-        """
-        insert or replace into folder_order (folder_name, order_value)
-        values (?, ?);
-      """,
-        [folders[i], i],
-      );
+  /// Folders and their nesting, rebuilt only when the folder set or layout
+  /// changes. Building it runs a schema check per folder.
+  FavoriteFolderTree get folderTree {
+    if (!isInitialized) return FavoriteFolderTree.empty;
+    return _folderTree ??= FavoriteFolderTree.build(
+      _getFolderNamesWithDB(),
+      _readFolderLinks(),
+    );
+  }
+
+  /// Puts [folder] under [parent] (null for the top level), as its last
+  /// subfolder.
+  void moveFolder(String folder, String? parent) {
+    var tree = folderTree;
+    if (!_folderTreeUsable) {
+      throw StateError("Folder nesting is unavailable");
     }
+    if (!tree.canMove(folder, parent)) {
+      throw ArgumentError("Cannot move '$folder' into '$parent'");
+    }
+    if (tree.parentOf(folder) == parent) return;
+    var children = tree.childLists();
+    children[tree.parentOf(folder)]!.remove(folder);
+    (children[parent] ??= []).add(folder);
+    _db.execute("BEGIN TRANSACTION");
+    try {
+      if (parent == null) {
+        _db.execute(
+          "delete from $_folderTreeTable where folder_name == ?;",
+          [folder],
+        );
+      } else {
+        _db.execute(
+          "insert or replace into $_folderTreeTable (folder_name, parent) "
+          "values (?, ?);",
+          [folder, parent],
+        );
+      }
+      _writeFolderOrder(children);
+    } catch (e) {
+      _db.execute("ROLLBACK");
+      rethrow;
+    }
+    _db.execute("COMMIT");
+    _folderTree = null;
+    notifyListeners();
+  }
+
+  /// Sets the order of [parent]'s subfolders (null for the top level). Names
+  /// that are no longer subfolders are skipped and missing ones kept at the
+  /// end, so a list read before a sync still applies.
+  void reorderFolders(String? parent, List<String> order) {
+    var tree = folderTree;
+    var current = tree.childrenOf(parent);
+    var next = [
+      for (var f in order)
+        if (current.contains(f)) f,
+    ];
+    next = {...next, ...current}.toList();
+    var children = tree.childLists()..[parent] = next;
+    _db.execute("BEGIN TRANSACTION");
+    try {
+      _writeFolderOrder(children);
+    } catch (e) {
+      _db.execute("ROLLBACK");
+      rethrow;
+    }
+    _db.execute("COMMIT");
+    _folderTree = null;
     notifyListeners();
   }
 
@@ -769,12 +1006,22 @@ class LocalFavoritesManager with ChangeNotifier {
     """).first["c"];
   }
 
+  /// Every folder, each followed by its subfolders. A fresh list per call;
+  /// callers may modify it.
+  ///
   /// Empty while the store is down (init not run yet, or failed): reading
   /// through the `late` handle here used to throw LateInitializationError
   /// inside widget builds during degraded sessions, corrupting the element
   /// tree. Callers treat "no folders" as the safe degraded answer.
-  List<String> get folderNames =>
-      isInitialized ? _getFolderNamesWithDB() : const <String>[];
+  List<String> get folderNames => [...folderTree.ordered];
+
+  /// Folder names straight from the in-memory [counts] map, without copying
+  /// a list per call as [folderNames] does — meant for paths that run per
+  /// comic card or per frame (#263). Order is insertion order rather than the
+  /// user's display order, so use this only where membership is what matters,
+  /// not presentation.
+  Iterable<String> get folderNamesCached =>
+      isInitialized ? counts.keys : const <String>[];
 
   int maxValue(String folder) {
     return _db.select("""
@@ -826,9 +1073,19 @@ class LocalFavoritesManager with ChangeNotifier {
     return _getFolderComicsAsync(folder, _dbPath);
   }
 
-  List<FavoriteItem> getAllComics() {
+  List<FavoriteItem> getAllComics() => getComicsIn(folderNames);
+
+  /// Every favorited comic, without reading the rest of its row.
+  List<ComicID> allComicIds() => [
+    for (final folder in folderNames)
+      for (final row in _db.select('select id, type from "$folder";'))
+        ComicID(ComicType(row['type'] as int), row['id'] as String),
+  ];
+
+  /// Comics of [folders], each listed once.
+  List<FavoriteItem> getComicsIn(List<String> folders) {
     var res = <FavoriteItem>{};
-    for (final folder in folderNames) {
+    for (final folder in folders) {
       var comics = _db.select("""
         select * from "$folder";
       """);
@@ -853,28 +1110,62 @@ class LocalFavoritesManager with ChangeNotifier {
   ) {
     var res = <FavoriteItem>{};
     for (final folder in folders) {
-      var comics = db.select("""
-        select * from "$folder";
-      """);
+      ResultSet comics;
+      try {
+        comics = db.select("""
+          select * from "$folder";
+        """);
+      } on SqliteException {
+        // Deleted or renamed after this read was queued; failing here would
+        // leave the page waiting on a load that never finishes.
+        continue;
+      }
       res.addAll(comics.map((element) => FavoriteItem.fromRow(element)));
     }
     return res.toList();
   }
 
   /// Start a new isolate to get all the comics
-  Future<List<FavoriteItem>> getAllComicsAsync() {
-    return _getAllComicsAsync(folderNames, _dbPath);
+  Future<List<FavoriteItem>> getAllComicsAsync() =>
+      getComicsInAsync(folderNames);
+
+  Future<List<FavoriteItem>> getComicsInAsync(List<String> folders) {
+    return _getAllComicsAsync(folders, _dbPath);
+  }
+
+  /// The comic shown first in [folder], used as its cover.
+  FavoriteItem? firstComic(String folder) {
+    if (!existsFolder(folder)) return null;
+    var rows = _db.select("""
+      select * from "$folder"
+      order by display_order
+      limit 1;
+    """);
+    return rows.isEmpty ? null : FavoriteItem.fromRow(rows.first);
   }
 
   void addTagTo(String folder, String id, String tag) {
-    _db.execute(
-      """
-      update "$folder"
-      set tags = '$tag,' || tags
-      where id == ?
-    """,
-      [id],
-    );
+    _db.execute('BEGIN TRANSACTION');
+    try {
+      final rows = _db.select(
+        'select type, tags from "$folder" where id == ?;',
+        [id],
+      );
+      for (final row in rows) {
+        _db.execute(
+          'update "$folder" set tags = ? where id == ? and type == ?;',
+          [
+            jsonEncode([tag, ...FavoriteItem._parseTagsColumn(row['tags'])]),
+            id,
+            row['type'],
+          ],
+        );
+      }
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
     notifyListeners();
   }
 
@@ -895,7 +1186,7 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   bool existsFolder(String name) {
-    return folderNames.contains(name);
+    return folderTree.contains(name);
   }
 
   /// create a folder
@@ -911,7 +1202,7 @@ class LocalFavoritesManager with ChangeNotifier {
         throw "name is empty!";
       }
     }
-    if (existsFolder(name)) {
+    if (existsFolder(name) || isReservedFolderName(name)) {
       if (renameWhenInvalidName) {
         var prevName = name;
         int i = 0;
@@ -924,6 +1215,25 @@ class LocalFavoritesManager with ChangeNotifier {
       }
     }
     _createLocalFolderTable(name);
+    if (_folderTreeUsable) {
+      // Links left by a folder that had this name (deleted or renamed by a
+      // version without nesting) must not hand the new folder a parent or
+      // subfolders.
+      _db.execute(
+        "delete from $_folderTreeTable where folder_name == ? or parent == ?;",
+        [name, name],
+      );
+    }
+    // Appended after every existing folder; without a row the folder would
+    // sort with order 0 among folders the user had arranged.
+    _db.execute(
+      """
+      insert or replace into folder_order (folder_name, order_value)
+      values (?, (select coalesce(max(order_value), -1) + 1 from folder_order));
+    """,
+      [name],
+    );
+    _folderTree = null;
     counts[name] = 0;
     notifyListeners();
     return name;
@@ -1042,6 +1352,30 @@ class LocalFavoritesManager with ChangeNotifier {
     return true;
   }
 
+  void _copyFollowInfo(List<String> sources, String target, FavoriteItem item) {
+    final rows = <FollowUpdateInfoRow>[];
+    for (final source in sources) {
+      if (source == target) continue;
+      _ensureUpdateColumns(_db, source);
+      final row = _db.select(
+        'select * from "$source" where id = ? and type = ?',
+        [item.id, item.type.value],
+      ).firstOrNull;
+      if (row == null) continue;
+      rows.add((
+        id: item.id,
+        type: item.type.value,
+        lastUpdateTime: row['last_update_time'],
+        hasNewUpdate: row['has_new_update'] == 1,
+        lastCheckTime: row['last_check_time'],
+        flagUpdateTime: row['flag_update_time'],
+        followState: row['follow_state'],
+        lastUpdateEvent: row['last_update_event'],
+      ));
+    }
+    if (rows.isNotEmpty) _mergeFollowUpdateInfo(_db, {target: rows});
+  }
+
   void moveFavorite(
     String sourceFolder,
     String targetFolder,
@@ -1075,6 +1409,12 @@ class LocalFavoritesManager with ChangeNotifier {
       where id == ? and type == ?;
     """,
       [minValue(targetFolder) - 1, id, type.value],
+    );
+
+    _copyFollowInfo(
+      [sourceFolder],
+      targetFolder,
+      getComic(sourceFolder, id, type),
     );
 
     _db.execute(
@@ -1113,6 +1453,8 @@ class LocalFavoritesManager with ChangeNotifier {
         """,
           [displayOrder, item.id, item.type.value],
         );
+
+        _copyFollowInfo([sourceFolder], targetFolder, item);
 
         _db.execute(
           """
@@ -1166,6 +1508,8 @@ class LocalFavoritesManager with ChangeNotifier {
           [displayOrder, item.id, item.type.value],
         );
 
+        _copyFollowInfo([sourceFolder], targetFolder, item);
+
         displayOrder++;
       }
       notifyListeners();
@@ -1212,6 +1556,7 @@ class LocalFavoritesManager with ChangeNotifier {
           continue;
         }
         _insertLocalFavoriteItem(targetFolder, item, displayOrder);
+        _copyFollowInfo(folderNames, targetFolder, item);
         displayOrder++;
         added++;
         addedItems.add(item);
@@ -1224,27 +1569,27 @@ class LocalFavoritesManager with ChangeNotifier {
     _db.execute("COMMIT");
     counts[targetFolder] = count(targetFolder);
     refreshHashedIds();
-    if (addedItems.isNotEmpty) {
-    }
+    if (addedItems.isNotEmpty) {}
     notifyListeners();
     return added;
   }
 
   /// Move the given items into [targetFolder] from wherever they currently
-  /// live. Used by the "All folders" aggregated view: each item is inserted
-  /// into [targetFolder] and then removed from every other folder. This
-  /// removes the item from all of its source folders, consolidating it into
-  /// the target.
+  /// live. Used by the aggregated views: each item is inserted into
+  /// [targetFolder] and then removed from every other folder, or only from
+  /// [fromFolders] when given (a folder viewed with its subfolders).
   void batchMoveFavoritesToFolder(
     String targetFolder,
-    List<FavoriteItem> items,
-  ) {
+    List<FavoriteItem> items, {
+    List<String>? fromFolders,
+  }) {
     if (!existsFolder(targetFolder)) {
       throw Exception("Target folder does not exist");
     }
     _db.execute("BEGIN TRANSACTION");
     try {
-      var allFolders = _getFolderNamesWithDB();
+      var allFolders = fromFolders?.where(existsFolder).toList() ??
+          _getFolderNamesWithDB();
       var displayOrder = maxValue(targetFolder) + 1;
       for (var item in items) {
         var exists = _db.select(
@@ -1258,6 +1603,7 @@ class LocalFavoritesManager with ChangeNotifier {
           _insertLocalFavoriteItem(targetFolder, item, displayOrder);
           displayOrder++;
         }
+        _copyFollowInfo(allFolders, targetFolder, item);
         for (var folder in allFolders) {
           if (folder == targetFolder) continue;
           _db.execute(
@@ -1282,21 +1628,64 @@ class LocalFavoritesManager with ChangeNotifier {
     notifyListeners();
   }
 
-  /// delete a folder
-  void deleteFolder(String name) {
-    _db.execute("""
-      drop table "$name";
-    """);
-    _db.execute(
-      """
-      delete from folder_order
-      where folder_name == ?;
-    """,
-      [name],
-    );
-    counts.remove(name);
+  /// Deletes [name]. Its subfolders move up a level, or are deleted with it
+  /// when [withSubfolders] is set. Returns every folder deleted.
+  List<String> deleteFolder(String name, {bool withSubfolders = false}) {
+    var tree = folderTree;
+    var deleted = [
+      name,
+      if (withSubfolders) ...tree.descendantsOf(name),
+    ];
+    _db.execute("BEGIN TRANSACTION");
+    try {
+      for (var folder in deleted) {
+        _db.execute('drop table "$folder";');
+        _db.execute(
+          "delete from folder_order where folder_name == ?;",
+          [folder],
+        );
+        // Otherwise a later folder of this name would inherit the link.
+        _db.execute(
+          "delete from folder_sync where folder_name == ?;",
+          [folder],
+        );
+        if (_folderTreeUsable) {
+          _db.execute(
+            "delete from $_folderTreeTable where folder_name == ?;",
+            [folder],
+          );
+        }
+      }
+      if (_folderTreeUsable && !withSubfolders) {
+        // Promoted children keep their place: folder_order already lists
+        // them right after the folder that is going away.
+        var parent = tree.parentOf(name);
+        if (parent == null) {
+          _db.execute(
+            "delete from $_folderTreeTable where parent == ?;",
+            [name],
+          );
+        } else {
+          _db.execute(
+            "update $_folderTreeTable set parent = ? where parent == ?;",
+            [parent, name],
+          );
+        }
+      }
+    } catch (e) {
+      _db.execute("ROLLBACK");
+      rethrow;
+    }
+    _db.execute("COMMIT");
+    // Deleting an old folder that held the layout table's name frees it.
+    if (!_folderTreeUsable) _ensureBookkeepingTables();
+    _folderTree = null;
+    for (var folder in deleted) {
+      counts.remove(folder);
+    }
     refreshHashedIds();
     notifyListeners();
+    return deleted;
   }
 
   void deleteComicWithId(String folder, String id, ComicType type) {
@@ -1347,9 +1736,14 @@ class LocalFavoritesManager with ChangeNotifier {
     notifyListeners();
   }
 
-  void batchDeleteComicsInAllFolders(List<ComicID> comics) {
+  /// Removes [comics] from every folder, or only from [inFolders] when given.
+  void batchDeleteComicsInAllFolders(
+    List<ComicID> comics, {
+    List<String>? inFolders,
+  }) {
     _db.execute("BEGIN TRANSACTION");
-    var folderNames = _getFolderNamesWithDB();
+    var folderNames = inFolders?.where(existsFolder).toList() ??
+        _getFolderNamesWithDB();
     try {
       for (var comic in comics) {
         LocalFavoriteImageProvider.delete(comic.id, comic.type.value);
@@ -1370,9 +1764,12 @@ class LocalFavoritesManager with ChangeNotifier {
     }
     initCounts();
     _db.execute("COMMIT");
-    for (var comic in comics) {
-      var hash = comic.id.hashCode ^ comic.type.value;
-      _hashedIds.remove(hash);
+    // With a scope the comic may remain elsewhere; initCounts re-reads the ids.
+    if (inFolders == null) {
+      for (var comic in comics) {
+        var hash = comic.id.hashCode ^ comic.type.value;
+        _hashedIds.remove(hash);
+      }
     }
     notifyListeners();
   }
@@ -1426,45 +1823,83 @@ class LocalFavoritesManager with ChangeNotifier {
   }
 
   void rename(String before, String after) {
-    if (existsFolder(after)) {
+    if (existsFolder(after) || isReservedFolderName(after)) {
       throw "Name already exists!";
     }
     if (after.contains('"')) {
       throw "Invalid name";
     }
-    _db.execute("""
-      ALTER TABLE "$before"
-      RENAME TO "$after";
-    """);
-    _db.execute(
-      """
-      update folder_order
-      set folder_name = ?
-      where folder_name == ?;
-    """,
-      [after, before],
-    );
-    _db.execute(
-      """
-      update folder_sync
-      set folder_name = ?
-      where folder_name == ?;
-    """,
-      [after, before],
-    );
+    _db.execute("BEGIN TRANSACTION");
+    try {
+      var table = before;
+      if (before.toLowerCase() == after.toLowerCase()) {
+        // Table names ignore letter case, so SQLite refuses a rename that only
+        // changes it; going through another name gets there.
+        table = "$before\u0001renaming";
+        _db.execute('ALTER TABLE "$before" RENAME TO "$table";');
+      }
+      _db.execute("""
+        ALTER TABLE "$table"
+        RENAME TO "$after";
+      """);
+      _db.execute(
+        """
+        update folder_order
+        set folder_name = ?
+        where folder_name == ?;
+      """,
+        [after, before],
+      );
+      _db.execute(
+        """
+        update folder_sync
+        set folder_name = ?
+        where folder_name == ?;
+      """,
+        [after, before],
+      );
+      if (_folderTreeUsable) {
+        // Same cleanup as createFolder: stale links naming [after] go first.
+        _db.execute(
+          "delete from $_folderTreeTable where folder_name == ? or parent == ?;",
+          [after, after],
+        );
+        _db.execute(
+          "update $_folderTreeTable set folder_name = ? where folder_name == ?;",
+          [after, before],
+        );
+        _db.execute(
+          "update $_folderTreeTable set parent = ? where parent == ?;",
+          [after, before],
+        );
+      }
+    } catch (e) {
+      _db.execute("ROLLBACK");
+      rethrow;
+    }
+    _db.execute("COMMIT");
+    if (!_folderTreeUsable) _ensureBookkeepingTables();
+    _folderTree = null;
     counts[after] = counts[before] ?? 0;
     counts.remove(before);
     notifyListeners();
   }
 
   void onRead(String id, ComicType type) async {
-    final moveMode = appdata.settings['moveFavoriteAfterRead']?.toString() ?? 'none';
+    final moveMode =
+        appdata.settings['moveFavoriteAfterRead']?.toString() ?? 'none';
     if (moveMode == "none") {
       markAsRead(id, type);
       return;
     }
-    var followUpdatesFolder = appdata.settings['followUpdatesFolder'];
+    // Every followed folder holding this comic gets its flag cleared: the flag
+    // is per folder row, and leaving a duplicate row set would let the update
+    // mark come back from whichever row the list happens to keep (#263).
+    var followedFolders = FollowUpdateScope.folders().toSet();
     var changed = false;
+    // Refreshed once after the loop: the comic can sit in several followed
+    // folders, and each refresh reloads the whole follow-updates list.
+    var clearedFollowFlag = false;
     for (final folder in folderNames) {
       var rows = _db.select(
         """
@@ -1499,26 +1934,27 @@ class LocalFavoritesManager with ChangeNotifier {
         // Clearing the flag here is also a read assertion: stamp
         // flag_update_time so a cross-device merge can rank this read against a
         // remote unread mark (see mergeUpdateInfoInto). Same as markAsRead.
-        var clearFlagSql = followUpdatesFolder == folder
-            ? "has_new_update = 0, "
-              "flag_update_time = ${DateTime.now().millisecondsSinceEpoch},"
-            : "";
+        if (followedFolders.contains(folder)) {
+          _markFollowRowRead(folder, id, type);
+        }
         _db.execute(
           """
             UPDATE "$folder"
             SET
               $updateLocationSql
-              $clearFlagSql
               time = ?
             WHERE id == ? and type == ?;
           """,
           [newTime, id, type.value],
         );
-        if (followUpdatesFolder == folder) {
-          updateFollowUpdatesUI();
+        if (followedFolders.contains(folder)) {
+          clearedFollowFlag = true;
         }
         changed = true;
       }
+    }
+    if (clearedFollowFlag) {
+      updateFollowUpdatesUI();
     }
     if (changed) {
       notifyListeners();
@@ -1609,7 +2045,7 @@ class LocalFavoritesManager with ChangeNotifier {
         set tags = ?
         where id == ?;
       """,
-      [tags.join(","), id],
+      [jsonEncode(tags), id],
     );
     notifyListeners();
   }
@@ -1617,6 +2053,64 @@ class LocalFavoritesManager with ChangeNotifier {
   bool isExist(String id, ComicType type) {
     var hash = id.hashCode ^ type.value;
     return _hashedIds.containsKey(hash);
+  }
+
+  void updateTitle(String id, ComicType type, String title) {
+    final folders = find(id, type);
+    if (folders.isEmpty) return;
+    var changed = false;
+    _db.execute('BEGIN TRANSACTION');
+    try {
+      for (final folder in folders) {
+        _db.execute(
+          'UPDATE "$folder" SET name = ? WHERE id = ? AND type = ? AND name IS NOT ?',
+          [title, id, type.value, title],
+        );
+        if (_db.updatedRows > 0) changed = true;
+      }
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+    if (changed) notifyListeners();
+  }
+
+  Future<bool> refreshComicInfo(
+    String folder,
+    FavoriteItem comic, {
+    required bool Function() isCanceled,
+  }) async {
+    final load = comic.type.comicSource?.loadComicInfo;
+    if (load == null) return false;
+    for (var attempt = 1; !isCanceled(); attempt++) {
+      final ComicDetails details;
+      try {
+        details = (await load(comic.id)).data;
+      } catch (_) {
+        if (attempt == 3) rethrow;
+        continue;
+      }
+      if (isCanceled() ||
+          !existsFolder(folder) ||
+          !comicExists(folder, comic.id, comic.type)) {
+        return false;
+      }
+      if (details.title.trim().isNotEmpty) comic.name = details.title;
+      comic.coverPath = details.cover;
+      comic.author =
+          details.subTitle ?? details.tags['author']?.firstOrNull ?? comic.author;
+      comic.tags = [
+        for (final group in details.tags.entries)
+          if (!const {'author', 'artist', 'time'}.contains(
+            group.key.toLowerCase(),
+          ))
+            for (final tag in group.value) '${group.key}:$tag',
+      ];
+      updateInfo(folder, comic);
+      return true;
+    }
+    return false;
   }
 
   void updateInfo(
@@ -1635,7 +2129,7 @@ class LocalFavoritesManager with ChangeNotifier {
         comic.name,
         comic.author,
         comic.coverPath,
-        comic.tags.join(","),
+        jsonEncode(comic.tags),
         comic.id,
         comic.type.value,
       ],
@@ -1661,13 +2155,16 @@ class LocalFavoritesManager with ChangeNotifier {
     });
   }
 
-  void fromJson(String json) {
+  /// Imports a folder written by [folderToJson] under [parent] (null for the
+  /// top level) and returns its name. Old exports carry no nesting, so the
+  /// format is unchanged.
+  String fromJson(String json, {String? parent}) {
     var data = jsonDecode(json);
     var folder = data["name"];
     if (folder == null || folder is! String) {
       throw "Invalid data";
     }
-    if (existsFolder(folder)) {
+    if (existsFolder(folder) || isReservedFolderName(folder)) {
       int i = 0;
       while (existsFolder("$folder($i)")) {
         i++;
@@ -1675,6 +2172,9 @@ class LocalFavoritesManager with ChangeNotifier {
       folder = "$folder($i)";
     }
     createFolder(folder);
+    if (parent != null && _folderTreeUsable && existsFolder(parent)) {
+      moveFolder(folder, parent);
+    }
     for (var comic in data["comics"]) {
       try {
         addComic(folder, FavoriteItem.fromJson(comic));
@@ -1682,15 +2182,15 @@ class LocalFavoritesManager with ChangeNotifier {
         Log.error("Import Data", e.toString());
       }
     }
+    return folder;
   }
 
   void prepareTableForFollowUpdates(String table, [bool clearData = true]) {
     _ensureUpdateColumns(_db, table);
     if (clearData) {
-      _db.execute("""
-        update "$table"
-        set has_new_update = 0;
-      """);
+      for (final row in _db.select('select id, type from "$table"')) {
+        _markFollowRowRead(table, row['id'], ComicType(row['type']));
+      }
     }
   }
 
@@ -1701,10 +2201,19 @@ class LocalFavoritesManager with ChangeNotifier {
         .toSet();
   }
 
-  /// Adds the follow-update columns ("last_update_time", "has_new_update",
-  /// "last_check_time", "flag_update_time") to [table] if missing.
+  /// Adds missing follow-update columns to older folder tables.
   static void _ensureUpdateColumns(CommonDatabase db, String table) {
     var columns = _columnsOf(db, table);
+    for (final entry in {
+      'follow_state': 'text',
+      'last_update_event': 'int',
+    }.entries) {
+      if (!columns.contains(entry.key)) {
+        db.execute(
+          'alter table "$table" add column ${entry.key} ${entry.value};',
+        );
+      }
+    }
     if (!columns.contains("last_update_time")) {
       db.execute("""
         alter table "$table"
@@ -1728,6 +2237,9 @@ class LocalFavoritesManager with ChangeNotifier {
         alter table "$table"
         add column flag_update_time int;
       """);
+    }
+    if (!columns.contains('last_failed_check_time')) {
+      db.execute('alter table "$table" add column last_failed_check_time int');
     }
   }
 
@@ -1764,7 +2276,14 @@ class LocalFavoritesManager with ChangeNotifier {
       var hasFlag = columns.contains('has_new_update');
       var hasCheck = columns.contains('last_check_time');
       var hasFlagTime = columns.contains('flag_update_time');
-      if (!hasTime && !hasFlag && !hasCheck && !hasFlagTime) {
+      var hasState = columns.contains('follow_state');
+      var hasEvent = columns.contains('last_update_event');
+      if (!hasTime &&
+          !hasFlag &&
+          !hasCheck &&
+          !hasFlagTime &&
+          !hasState &&
+          !hasEvent) {
         continue;
       }
       // A read that cleared the flag (has_new_update == 0, flag_update_time set)
@@ -1775,6 +2294,8 @@ class LocalFavoritesManager with ChangeNotifier {
         if (hasTime) 'last_update_time is not null',
         if (hasCheck) 'last_check_time is not null',
         if (hasFlagTime) 'flag_update_time is not null',
+        if (hasState) 'follow_state is not null',
+        if (hasEvent) 'last_update_event is not null',
       ];
       var rows = db.select(
         'select * from "$table" where ${conditions.join(' or ')};',
@@ -1797,6 +2318,8 @@ class LocalFavoritesManager with ChangeNotifier {
           flagUpdateTime: hasFlagTime
               ? (row['flag_update_time'] as num?)?.toInt()
               : null,
+          followState: hasState ? row['follow_state'] as String? : null,
+          lastUpdateEvent: hasEvent ? row['last_update_event'] as int? : null,
         ));
       }
       if (snapshot.isNotEmpty) {
@@ -1825,6 +2348,11 @@ class LocalFavoritesManager with ChangeNotifier {
   ///   from an older build and thus older in time. When NEITHER side has a
   ///   timestamp (both legacy), it falls back to the sticky OR that #106
   ///   introduced, so an unread mark is still never silently lost.
+  ///   Exception: when both sides are dated and hold the same
+  ///   `last_update_time`, a read on either side wins regardless of order. A
+  ///   check raises the flag only when its baseline differs, so a flag for an
+  ///   update the other device already read comes from a device that checked
+  ///   before receiving that read; its newer timestamp must not resurrect it.
   /// - `last_update_time` / `last_check_time` follow the freshest check: they
   ///   are restored from the snapshot only when its check is at least as
   ///   recent as the imported row's. Restoring a stale baseline would make
@@ -1840,69 +2368,123 @@ class LocalFavoritesManager with ChangeNotifier {
     if (snapshot.isEmpty) {
       return;
     }
-    var tables = _favoriteFolderTablesOf(db).toSet();
     db.execute('begin;');
     try {
-      for (var entry in snapshot.entries) {
-        var table = entry.key;
-        if (!tables.contains(table)) {
-          continue;
-        }
-        _ensureUpdateColumns(db, table);
-        // SQLite evaluates every RHS against the pre-update row, so the
-        // `flag_update_time` / `last_check_time` read inside these CASEs sees
-        // the imported value even though the same statement also reassigns it.
-        // `?l*` = snapshot (this device); bare columns = imported (backup).
-        var statement = db.prepare("""
-          update "$table" set
-            has_new_update = case
-              when ? is not null and flag_update_time is not null
-                then case when ? >= flag_update_time
-                  then ? else coalesce(has_new_update, 0) end
-              when ? is not null then ?
-              when flag_update_time is not null then coalesce(has_new_update, 0)
-              else (coalesce(has_new_update, 0) | ?) end,
-            flag_update_time = case
-              when ? is not null and (flag_update_time is null or ? >= flag_update_time)
-                then ?
-              else flag_update_time end,
-            last_update_time = case
-              when ? >= coalesce(last_check_time, 0) and ? is not null then ?
-              else last_update_time end,
-            last_check_time = case
-              when ? >= coalesce(last_check_time, 0) and ? is not null then ?
-              else last_check_time end
-          where id == ? and type == ?;
-        """);
-        try {
-          for (var row in entry.value) {
-            var checkTime = row.lastCheckTime ?? 0;
-            var flagTime = row.flagUpdateTime;
-            var flag = row.hasNewUpdate ? 1 : 0;
-            statement.execute([
-              // has_new_update
-              flagTime, // both-dated guard
-              flagTime, flag, // local newer -> local flag
-              flagTime, flag, // only local dated -> local flag
-              flag, // neither dated -> OR
-              // flag_update_time
-              flagTime, flagTime, flagTime,
-              // last_update_time
-              checkTime, row.lastUpdateTime, row.lastUpdateTime,
-              // last_check_time
-              checkTime, row.lastCheckTime, row.lastCheckTime,
-              row.id,
-              row.type,
-            ]);
-          }
-        } finally {
-          statement.dispose();
-        }
-      }
+      _mergeFollowUpdateInfo(db, snapshot);
       db.execute('commit;');
     } catch (_) {
       db.execute('rollback;');
       rethrow;
+    }
+  }
+
+  static void _mergeFollowUpdateInfo(
+    CommonDatabase db,
+    FollowUpdateInfoSnapshot snapshot,
+  ) {
+    var tables = _favoriteFolderTablesOf(db).toSet();
+    for (var entry in snapshot.entries) {
+      var table = entry.key;
+      if (!tables.contains(table)) {
+        continue;
+      }
+      _ensureUpdateColumns(db, table);
+      // SQLite evaluates every RHS against the pre-update row, so the
+      // columns read inside these CASEs see the imported values even though
+      // the same statement also reassigns them.
+      // ?1 flag time, ?2 flag, ?3 update time, ?4 check time (0 if none),
+      // ?5 check time: snapshot (this device); bare columns = imported.
+      const sameUpdate =
+          '?1 is not null and flag_update_time is not null '
+          'and ?3 is not null and ?3 == last_update_time';
+      var statement = db.prepare("""
+          update "$table" set
+            has_new_update = case
+              when $sameUpdate then coalesce(has_new_update, 0) & ?2
+              when ?1 is not null and flag_update_time is not null
+                then case when ?1 >= flag_update_time
+                  then ?2 else coalesce(has_new_update, 0) end
+              when ?1 is not null then ?2
+              when flag_update_time is not null then coalesce(has_new_update, 0)
+              else (coalesce(has_new_update, 0) | ?2) end,
+            flag_update_time = case
+              when $sameUpdate and ?2 != coalesce(has_new_update, 0)
+                then case when ?2 == 0 then ?1 else flag_update_time end
+              when ?1 is not null and (flag_update_time is null or ?1 >= flag_update_time)
+                then ?1
+              else flag_update_time end,
+            last_update_time = case
+              when ?4 >= coalesce(last_check_time, 0) and ?3 is not null then ?3
+              else last_update_time end,
+            last_check_time = case
+              when ?4 >= coalesce(last_check_time, 0) and ?5 is not null then ?5
+              else last_check_time end
+          where id == ?6 and type == ?7;
+        """);
+      try {
+        for (var row in entry.value) {
+          final imported = db.select(
+            'select * from "$table" where id = ? and type = ?',
+            [row.id, row.type],
+          ).firstOrNull;
+          if (imported == null) continue;
+          final localState = ChapterFollowState.decode(row.followState);
+          final remoteState = ChapterFollowState.decode(
+            imported['follow_state'],
+          );
+          if (localState != null || remoteState != null) {
+            // Reuse date arbitration below for the date flag alone.
+            db.execute(
+              'update "$table" set has_new_update = ? where id = ? and type = ?',
+              [
+                remoteState?.dateUnread == true ||
+                        (remoteState == null && imported['has_new_update'] == 1)
+                    ? 1
+                    : 0,
+                row.id,
+                row.type,
+              ],
+            );
+          }
+          statement.execute([
+            row.flagUpdateTime,
+            (localState?.dateUnread ?? row.hasNewUpdate) ? 1 : 0,
+            row.lastUpdateTime,
+            row.lastCheckTime ?? 0,
+            row.lastCheckTime,
+            row.id,
+            row.type,
+          ]);
+          if (localState != null || remoteState != null) {
+            final state = localState ?? remoteState!;
+            if (localState != null && remoteState != null) {
+              state.merge(remoteState);
+              if ((imported['last_check_time'] as int? ?? 0) >
+                  (row.lastCheckTime ?? 0)) {
+                state.mode = remoteState.mode;
+              }
+            }
+            state.dateUnread =
+                db.select(
+                  'select has_new_update from "$table" where id = ? and type = ?',
+                  [row.id, row.type],
+                ).first['has_new_update'] ==
+                1;
+            db.execute(
+              'update "$table" set follow_state = ?, has_new_update = ? where id = ? and type = ?',
+              [state.encode(), state.hasUnread ? 1 : 0, row.id, row.type],
+            );
+          }
+          if (row.lastUpdateEvent != null) {
+            db.execute(
+              'update "$table" set last_update_event = max(coalesce(last_update_event, 0), ?) where id = ? and type = ?',
+              [row.lastUpdateEvent, row.id, row.type],
+            );
+          }
+        }
+      } finally {
+        statement.dispose();
+      }
     }
   }
 
@@ -1933,60 +2515,136 @@ class LocalFavoritesManager with ChangeNotifier {
     }
   }
 
+  /// Commit a comic's folder copies together so retries cannot lose an event.
+  bool applyFollowChecks(
+    List<String> folders,
+    FavoriteItem item, {
+    required String mode,
+    String? updateTime,
+    Set<String>? chapters,
+  }) {
+    var updated = false;
+    _db.execute('begin');
+    try {
+      final tables = _existingFolders(folders);
+      var updateEvent = DateTime.now().millisecondsSinceEpoch;
+      // Recovery uses the maximum marker across copies, including synced clocks.
+      for (final folder in tables) {
+        _ensureUpdateColumns(_db, folder);
+        final previousEvent = _db.select(
+          'select last_update_event from "$folder" where id = ? and type = ?',
+          [item.id, item.type.value],
+        ).firstOrNull?['last_update_event'] as int?;
+        if (previousEvent != null && previousEvent >= updateEvent) {
+          updateEvent = previousEvent + 1;
+        }
+      }
+      for (final folder in tables) {
+        updateInfo(folder, item, false, false);
+        updated =
+            applyFollowCheck(
+              folder,
+              item.id,
+              item.type,
+              mode: mode,
+              updateTime: updateTime,
+              chapters: chapters,
+              updateEvent: updateEvent,
+            ) ||
+            updated;
+      }
+      _db.execute('commit');
+      return updated;
+    } catch (_) {
+      _db.execute('rollback');
+      rethrow;
+    }
+  }
+
+  /// Called inside the update write queue; compare with the current DB row.
+  bool applyFollowCheck(
+    String folder,
+    String id,
+    ComicType type, {
+    required String mode,
+    String? updateTime,
+    Set<String>? chapters,
+    int? updateEvent,
+  }) {
+    if (!counts.containsKey(folder)) return false;
+    _ensureUpdateColumns(_db, folder);
+    final row = _db.select(
+      'select * from "$folder" where id = ? and type = ?',
+      [id, type.value],
+    ).firstOrNull;
+    if (row == null) return false;
+    final previous = row['follow_state'] as String?;
+    var state = ChapterFollowState.decode(previous);
+    var changed = false;
+    var updated = false;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (mode == 'chapter') {
+      final initialize = state == null || state.mode != 'chapter';
+      state ??= ChapterFollowState(
+        mode: 'chapter',
+        known: {},
+        read: {},
+        dateUnread: row['has_new_update'] == 1,
+      );
+      final oldCount = state.known.length;
+      updated = state.check(chapters!, initialize: initialize);
+      changed = initialize || state.known.length != oldCount;
+    } else {
+      final switching = state != null && state.mode != 'date';
+      updated =
+          !switching &&
+          updateTime != null &&
+          updateTime != row['last_update_time'];
+      if (state != null && updateTime != null) {
+        changed = switching || (updated && !state.dateUnread);
+        state.mode = 'date';
+        state.dateUnread |= updated;
+      }
+    }
+    final event = updated
+        ? updateEvent ??
+              (now > (row['last_update_event'] as int? ?? 0)
+                  ? now
+                  : (row['last_update_event'] as int) + 1)
+        : row['last_update_event'];
+    _db.execute(
+      '''
+      update "$folder" set last_check_time = ?,
+        has_new_update = ?,
+        flag_update_time = case when ? then ? else flag_update_time end,
+        last_update_event = ?,
+        last_update_time = case when ? then ? else last_update_time end
+        ${changed ? ', follow_state = ?' : ''}
+      where id = ? and type = ?
+    ''',
+      [
+        now,
+        (state?.hasUnread ?? (row['has_new_update'] == 1 || updated)) ? 1 : 0,
+        updated && mode == 'date' ? 1 : 0,
+        now,
+        event,
+        mode == 'date' && updateTime != null ? 1 : 0,
+        updateTime,
+        if (changed) state!.encode(),
+        id,
+        type.value,
+      ],
+    );
+    return updated;
+  }
+
   void updateUpdateTime(
     String folder,
     String id,
     ComicType type,
     String updateTime,
   ) {
-    var row = _db
-        .select(
-          """
-      select last_update_time from "$folder"
-      where id == ? and type == ?;
-    """,
-          [id, type.value],
-        )
-        .firstOrNull;
-    if (row == null) {
-      // The comic left the folder while its check was in flight.
-      return;
-    }
-    var oldTime = row['last_update_time'];
-    var hasNewUpdate = oldTime != updateTime;
-    var now = DateTime.now().millisecondsSinceEpoch;
-    // The flag is sticky: a check may only RAISE has_new_update to 1, never
-    // clear it (`has_new_update | ?`). Clearing is the read path's job
-    // (markAsRead). This prevents a re-check / interrupted-and-restarted check
-    // from silently wiping an already-flagged-but-unread comic's badge when the
-    // in-memory snapshot (c.updateTime) has drifted from the DB — see the
-    // follow-update cancel race that turned "3 updates" into "2".
-    //
-    // flag_update_time records WHEN the flag value was last asserted, so a
-    // cross-device merge can let the more recent assertion win (a read on one
-    // device clearing a flag another device raised earlier, and vice versa).
-    // Stamp it only when this check actually raises the flag — a no-op re-check
-    // (`| 0`) leaves the flag value untouched, so bumping its timestamp would
-    // wrongly out-rank a genuine later read on another device.
-    _db.execute(
-      """
-      update "$folder"
-      set last_update_time = ?,
-          has_new_update = (coalesce(has_new_update, 0) | ?),
-          last_check_time = ?,
-          flag_update_time = case when ? == 1 then ? else flag_update_time end
-      where id == ? and type == ?;
-    """,
-      [
-        updateTime,
-        hasNewUpdate ? 1 : 0,
-        now,
-        hasNewUpdate ? 1 : 0,
-        now,
-        id,
-        type.value,
-      ],
-    );
+    applyFollowCheck(folder, id, type, mode: 'date', updateTime: updateTime);
   }
 
   void updateCheckTime(String folder, String id, ComicType type) {
@@ -2000,12 +2658,22 @@ class LocalFavoritesManager with ChangeNotifier {
     );
   }
 
-  int countUpdates(String folder) {
-    if (!isInitialized || !existsFolder(folder)) return 0;
-    return _db.select("""
-      select count(*) as c from "$folder"
-      where has_new_update == 1;
-    """).first['c'];
+  void recordFailedCheck(List<String> folders, String id, ComicType type) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _db.execute('begin');
+    try {
+      for (final folder in folders) {
+        if (!counts.containsKey(folder)) continue;
+        _db.execute(
+          'update "$folder" set last_failed_check_time = ? where id = ? and type = ?',
+          [now, id, type.value],
+        );
+      }
+      _db.execute('commit');
+    } catch (_) {
+      _db.execute('rollback');
+      rethrow;
+    }
   }
 
   List<FavoriteItemWithUpdateInfo> getUpdates(String folder) {
@@ -2023,17 +2691,148 @@ class LocalFavoritesManager with ChangeNotifier {
             e['last_update_time'],
             e['has_new_update'] == 1,
             e['last_check_time'],
+            e['last_failed_check_time'],
           ),
         )
         .toList();
+  }
+
+  /// Keeps only folders that actually exist, tested against the cached folder
+  /// set. [existsFolder] rebuilds the folder list (and runs a schema check per
+  /// folder) on each call, which is too costly for the follow-update paths that
+  /// run per rebuild or per comic (#263).
+  List<String> _existingFolders(List<String> folders) {
+    if (folders.isEmpty) return const [];
+    var known = counts.keys.toSet();
+    return folders.where(known.contains).toList();
+  }
+
+  /// Counts flagged comics across [folders], counting a comic favorited in
+  /// several of them once (#263). `union` (not `union all`) does the dedupe on
+  /// the (id, type) identity the folder tables are keyed by.
+  int countUpdatesIn(List<String> folders) {
+    if (!isInitialized) return 0;
+    var tables = _existingFolders(folders);
+    if (tables.isEmpty) return 0;
+    var union = tables
+        .map((f) => 'select id, type from "$f" where has_new_update == 1')
+        .join(' union ');
+    return _db.select('select count(*) as c from ($union);').first['c'];
+  }
+
+  /// Columns [FavoriteItem.fromRow] and the update-info wrapper read. Listed
+  /// explicitly because the union below needs every branch to line up, and
+  /// because skipping the columns nobody reads (display_order,
+  /// translated_tags, flag_update_time) measurably cuts the row fetch.
+  static const _followUpdateColumns = [
+    'id',
+    'name',
+    'author',
+    'type',
+    'tags',
+    'cover_path',
+    'time',
+    'authors',
+    'comic_status',
+    'update_time_meta',
+    'extra_meta',
+    'last_update_time',
+    'has_new_update',
+    'last_check_time',
+    'last_failed_check_time',
+    'last_update_event',
+  ];
+
+  /// Rows of [folders] deduplicated by (id, type) — one row per comic even when
+  /// it is favorited in several of them.
+  ///
+  /// The dedupe happens in SQL rather than after building the rows: a comic in
+  /// five folders used to be materialized five times and four thrown away, and
+  /// object construction (three JSON decodes per row) dominated the load once
+  /// the scope could cover the whole library. Measured on 10k rows over 20
+  /// folders (3k distinct comics): 110ms building every row, 25ms this way.
+  ///
+  /// `has_new_update` is aggregated so a comic flagged in ANY folder shows as
+  /// updated; the remaining columns come from whichever row SQLite groups on,
+  /// which is fine because the check writes them to every folder holding the
+  /// comic (see [updateComic]).
+  @visibleForTesting
+  static List<FavoriteItemWithUpdateInfo> queryComicsWithUpdatesInfoIn(
+    List<String> folders,
+    CommonDatabase db, {
+    ({String id, ComicType type})? onlyComic,
+  }) {
+    if (folders.isEmpty) {
+      // Growable: callers sort the result, and sort() throws on an
+      // unmodifiable list even when it is empty.
+      return [];
+    }
+    var branches = <String>[];
+    for (var folder in folders) {
+      // A folder that never carried follow-update bookkeeping is missing those
+      // columns; substitute nulls so its branch still lines up with the rest.
+      var present = _columnsOf(db, folder);
+      var selected = _followUpdateColumns
+          .map((c) => present.contains(c) ? '"$c"' : 'null as "$c"')
+          .join(', ');
+      branches.add('select $selected from "$folder"');
+    }
+    var columns = _followUpdateColumns
+        .map((c) => c == 'last_update_event' ? 'max("$c") as "$c"' : '"$c"')
+        .join(', ');
+    var res = db.select(
+      '''
+      select $columns, max(coalesce("has_new_update", 0)) as any_update
+      from (${branches.join(' union all ')})
+      ${onlyComic == null ? '' : 'where id = ? and type = ?'}
+      group by "id", "type";
+    ''', [if (onlyComic != null) ...[onlyComic.id, onlyComic.type.value]]);
+    return res
+        .map(
+          (e) => FavoriteItemWithUpdateInfo(
+            FavoriteItem.fromRow(e),
+            e['last_update_time'],
+            e['any_update'] == 1,
+            e['last_check_time'],
+            e['last_failed_check_time'],
+          ),
+        )
+        .toList();
+  }
+
+  /// Rows of [folders] as one list, keeping the first occurrence of a comic
+  /// that sits in more than one of them.
+  List<FavoriteItemWithUpdateInfo> getComicsWithUpdatesInfoIn(
+    List<String> folders, {
+    ({String id, ComicType type})? onlyComic,
+  }) {
+    if (!isInitialized) return [];
+    return queryComicsWithUpdatesInfoIn(
+      _existingFolders(folders), _db, onlyComic: onlyComic,
+    );
+  }
+
+  /// Same as [getComicsWithUpdatesInfoIn] but off the UI thread, for a scope
+  /// large enough that the query would jank the page transition.
+  Future<List<FavoriteItemWithUpdateInfo>> getComicsWithUpdatesInfoInAsync(
+    List<String> folders,
+  ) {
+    if (!isInitialized) return Future.value([]);
+    var tables = _existingFolders(folders);
+    if (tables.isEmpty) return Future.value([]);
+    return DatabaseGateway.instance.isolateOp(
+      _dbPath,
+      (db) async => queryComicsWithUpdatesInfoIn(tables, db),
+    );
   }
 
   static List<FavoriteItemWithUpdateInfo> _queryComicsWithUpdatesInfo(
     String folder,
     CommonDatabase db,
   ) {
+    final columns = _followUpdateColumns.join(', ');
     var res = db.select("""
-      select * from "$folder";
+      select $columns from "$folder";
     """);
     return res
         .map(
@@ -2042,6 +2841,7 @@ class LocalFavoritesManager with ChangeNotifier {
             e['last_update_time'],
             e['has_new_update'] == 1,
             e['last_check_time'],
+            e['last_failed_check_time'],
           ),
         )
         .toList();
@@ -2054,25 +2854,45 @@ class LocalFavoritesManager with ChangeNotifier {
     return _queryComicsWithUpdatesInfo(folder, _db);
   }
 
-  static Future<List<FavoriteItemWithUpdateInfo>> _getComicsWithUpdatesInfoAsync(
-    String folder,
-    String dbPath,
+  /// Follow-update bookkeeping of one comic, from the first of [folders] that
+  /// holds it. Runs per comic card, so membership is tested against the cached
+  /// folder set instead of [existsFolder], which rebuilds the folder list (and
+  /// runs a schema check per folder) on every call (#263). A read clears the
+  /// flag in every followed folder, so any row that holds it answers the same.
+  FavoriteItemWithUpdateInfo? getComicWithUpdatesInfoIn(
+    List<String> folders,
+    String id,
+    ComicType type,
   ) {
-    return DatabaseGateway.instance.isolateOp(
-      dbPath,
-      (db) async => _queryComicsWithUpdatesInfo(folder, db),
-    );
-  }
-
-  /// Same as [getComicsWithUpdatesInfo] but runs the query + row mapping in a
-  /// background isolate so a large folder doesn't jank the UI thread.
-  Future<List<FavoriteItemWithUpdateInfo>> getComicsWithUpdatesInfoAsync(
-    String folder,
-  ) {
-    if (!existsFolder(folder)) {
-      return Future.value(const []);
+    if (!isInitialized || folders.isEmpty) {
+      return null;
     }
-    return _getComicsWithUpdatesInfoAsync(folder, _dbPath);
+    // Runs per comic card. Most comics aren't favorited at all, and without
+    // this O(1) memory check each one paid a query per followed folder (#263).
+    if (!isExist(id, type)) {
+      return null;
+    }
+    for (var folder in _existingFolders(folders)) {
+      var res = _db.select(
+        """
+        select * from "$folder"
+        where id == ? and type == ?;
+      """,
+        [id, type.value],
+      );
+      if (res.isEmpty) {
+        continue;
+      }
+      var row = res.first;
+      return FavoriteItemWithUpdateInfo(
+        FavoriteItem.fromRow(row),
+        row['last_update_time'],
+        row['has_new_update'] == 1,
+        row['last_check_time'],
+        row['last_failed_check_time'],
+      );
+    }
+    return null;
   }
 
   FavoriteItemWithUpdateInfo? getComicWithUpdatesInfo(
@@ -2099,30 +2919,39 @@ class LocalFavoritesManager with ChangeNotifier {
       row['last_update_time'],
       row['has_new_update'] == 1,
       row['last_check_time'],
+      row['last_failed_check_time'],
+    );
+  }
+
+  void _markFollowRowRead(String folder, String id, ComicType type) {
+    _ensureUpdateColumns(_db, folder);
+    final row = _db.select(
+      'select follow_state from "$folder" where id = ? and type = ?',
+      [id, type.value],
+    ).firstOrNull;
+    if (row == null) return;
+    final state = ChapterFollowState.decode(row['follow_state']);
+    state?.markRead();
+    _db.execute(
+      '''update "$folder" set has_new_update = 0,
+      flag_update_time = ?, follow_state = ? where id = ? and type = ?''',
+      [DateTime.now().millisecondsSinceEpoch, state?.encode(), id, type.value],
     );
   }
 
   void markAsRead(String id, ComicType type) {
-    var folder = appdata.settings['followUpdatesFolder'];
-    // Reading any comic funnels through here (onRead); the setting is null
-    // whenever follow-updates isn't configured, and passing null into
-    // existsFolder(String) would throw on every reader open.
-    if (folder is! String || !existsFolder(folder)) {
+    // Reading any comic funnels through here (onRead), so this stays cheap and
+    // silent when follow-updates isn't configured at all.
+    var folders = FollowUpdateScope.folders();
+    if (folders.isEmpty) {
       return;
     }
     // Stamp flag_update_time so this clear can out-rank a remote flag on the
     // next sync merge: reading a comic on one device must propagate "read" to
     // the others, which the old sticky-OR merge could never express.
-    _ensureUpdateColumns(_db, folder);
-    _db.execute(
-      """
-      update "$folder"
-      set has_new_update = 0,
-          flag_update_time = ?
-      where id == ? and type == ?;
-    """,
-      [DateTime.now().millisecondsSinceEpoch, id, type.value],
-    );
+    for (var folder in _existingFolders(folders)) {
+      _markFollowRowRead(folder, id, type);
+    }
     // Refresh the follow-updates count badge on the home screen and the
     // follow-updates page list. Without this, reading a comic (which calls
     // onRead -> markAsRead when moveFavoriteAfterRead is "none") clears

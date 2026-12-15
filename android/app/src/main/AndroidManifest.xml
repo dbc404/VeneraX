@@ -1,5 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
@@ -16,6 +18,10 @@
         android:label="VeneraX"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
+        <service
+            android:name=".FollowUpdatesJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="true" />
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -26,6 +32,9 @@
             android:hardwareAccelerated="true"
             android:enableOnBackInvokedCallback="true"
             android:windowSoftInputMode="adjustResize">
+            <meta-data
+                android:name="flutter_deeplinking_enabled"
+                android:value="false" />
             <!-- Specifies an Android theme to apply to this Activity as soon as
                  the Android process has started. This theme is visible to the user
                  while the Flutter UI initializes. After that, this theme continues
@@ -148,6 +157,48 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity-alias>
+        <receiver
+            android:name=".ReadingCoverWidget"
+            android:exported="false"
+            android:label="@string/reading_widget_cover_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/reading_widget_cover" />
+        </receiver>
+        <receiver
+            android:name=".ReadingListWidget"
+            android:exported="false"
+            android:label="@string/reading_widget_list_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/reading_widget_list" />
+        </receiver>
+        <receiver android:name=".FollowingCoverWidget" android:exported="false" android:label="@string/reading_widget_following_cover">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/reading_widget_cover" />
+        </receiver>
+        <receiver android:name=".FollowingListWidget" android:exported="false" android:label="@string/reading_widget_following_list">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/reading_widget_list" />
+        </receiver>
+        <receiver android:name=".UpdatesCoverWidget" android:exported="false" android:label="@string/reading_widget_updates_cover">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/reading_widget_cover" />
+        </receiver>
+        <receiver android:name=".UpdatesListWidget" android:exported="false" android:label="@string/reading_widget_updates_list">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/reading_widget_list" />
+        </receiver>
+        <receiver android:name=".LocalCoverWidget" android:exported="false" android:label="@string/reading_widget_local_cover">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/reading_widget_cover" />
+        </receiver>
+        <receiver android:name=".LocalListWidget" android:exported="false" android:label="@string/reading_widget_local_list">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/reading_widget_list" />
+        </receiver>
         <!-- Service required by the icon-switching plugin. -->
         <service
             android:name="com.solusibejo.flutter_dynamic_icon_plus.FlutterDynamicIconPlusService"
@@ -177,6 +228,12 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <!-- Records uncaught Java exceptions; created ahead of the other providers. -->
+        <provider
+            android:name=".DiagnosticsInitProvider"
+            android:authorities="${applicationId}.diagnostics-init"
+            android:exported="false"
+            android:initOrder="1000" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

@@ -1,14 +1,51 @@
 part of 'favorites_page.dart';
 
-/// Open a dialog to create a new favorite folder.
-Future<void> newFolder() async {
-  return showDialog(
-      context: App.rootContext,
-      builder: (context) {
-        var controller = TextEditingController();
-        String? error;
+enum _NewFolderPosition { first, last, afterCurrent }
 
-        return StatefulBuilder(builder: (context, setState) {
+/// Open a dialog to create a new favorite folder under [parent] (null for the
+/// top level). Returns the created folder's name.
+Future<String?> newFolder({String? parent, String? currentFolder}) async {
+  String? created;
+  await showDialog(
+    context: App.rootContext,
+    builder: (context) {
+      var controller = TextEditingController();
+      String? error;
+      var manager = LocalFavoritesManager();
+      var location = parent;
+      var position = _NewFolderPosition.first;
+      var canNest =
+          manager.supportsFolderNesting &&
+          manager.folderTree.ordered.isNotEmpty;
+
+      bool hasCurrentSibling() {
+        var tree = manager.folderTree;
+        return currentFolder != null &&
+            tree.contains(currentFolder) &&
+            tree.parentOf(currentFolder) == location;
+      }
+
+      void placeCreatedFolder() {
+        if (position == _NewFolderPosition.last) return;
+        var tree = manager.folderTree;
+        var actualParent = tree.parentOf(created!);
+        var siblings = [...tree.childrenOf(actualParent)]..remove(created);
+        var index = 0;
+        if (position == _NewFolderPosition.afterCurrent &&
+            actualParent == location &&
+            hasCurrentSibling()) {
+          index = siblings.indexOf(currentFolder!) + 1;
+        }
+        siblings.insert(index, created!);
+        manager.reorderFolders(actualParent, siblings);
+      }
+
+      return StatefulBuilder(
+        builder: (context, setState) {
+          if (position == _NewFolderPosition.afterCurrent &&
+              !hasCurrentSibling()) {
+            position = _NewFolderPosition.first;
+          }
           return ContentDialog(
             title: "New Folder".tl,
             content: Column(
@@ -27,57 +64,184 @@ Future<void> newFolder() async {
                     }
                   },
                 ),
+                if (canNest)
+                  _FolderLocationPicker(
+                    value: location,
+                    onChanged: (v) => setState(() => location = v),
+                  ),
+                _FolderPositionPicker(
+                  value: position,
+                  currentFolder: hasCurrentSibling() ? currentFolder : null,
+                  onChanged: (v) => setState(() => position = v),
+                ),
               ],
             ).paddingHorizontal(16),
             actions: [
-              TextButton(
+              OutlinedButton(
                 child: Text("Import from file".tl),
                 onPressed: () async {
-                  var file = await selectFile(ext: ['json']);
-                  if (file == null) return;
-                  var data = await file.readAsBytes();
                   try {
-                    LocalFavoritesManager().fromJson(utf8.decode(data));
+                    var file = await selectFile(ext: ['json']);
+                    if (file == null || !context.mounted) return;
+                    var data = await file.readAsBytes();
+                    if (!context.mounted) return;
+                    created = manager.fromJson(
+                      utf8.decode(data),
+                      parent: location,
+                    );
+                    placeCreatedFolder();
                   } catch (e) {
-                    context.showMessage(message: "Failed to import".tl);
-                    return;
+                    Log.error("Import Folder", e.toString());
+                    if (!context.mounted) return;
+                    context.showMessage(
+                      message: created == null
+                          ? "Failed to import".tl
+                          : "Folder created, but its placement could not be applied."
+                                .tl,
+                    );
+                    if (created == null) return;
                   }
                   context.pop();
                 },
-              ).paddingRight(4),
+              ),
               FilledButton(
                 onPressed: () {
                   var e = validateFolderName(controller.text);
                   if (e != null) {
-                    setState(() {
-                      error = e;
-                    });
-                  } else {
-                    LocalFavoritesManager().createFolder(controller.text);
-                    context.pop();
+                    setState(() => error = e);
+                    return;
                   }
+                  try {
+                    created = manager.createFolder(controller.text);
+                    if (location != null &&
+                        manager.supportsFolderNesting &&
+                        manager.existsFolder(location!)) {
+                      manager.moveFolder(created!, location);
+                    }
+                    placeCreatedFolder();
+                  } catch (err) {
+                    Log.error("Create Folder", err.toString());
+                    if (created == null) {
+                      setState(() => error = err.toString());
+                      return;
+                    }
+                    context.showMessage(
+                      message:
+                          "Folder created, but its placement could not be applied."
+                              .tl,
+                    );
+                  }
+                  context.pop();
                 },
                 child: Text("Create".tl),
               ),
             ],
           );
-        });
-      });
+        },
+      );
+    },
+  );
+  return created;
 }
 
-String? validateFolderName(String newFolderName) {
-  var folders = LocalFavoritesManager().folderNames;
+/// [renaming] is the folder being renamed, which may keep its own name in
+/// another letter case.
+String? validateFolderName(String newFolderName, {String? renaming}) {
+  // Folders are tables, and table names ignore letter case.
+  var lower = newFolderName.toLowerCase();
+  var taken = LocalFavoritesManager().folderNames.any(
+        (f) => f != renaming && f.toLowerCase() == lower,
+      );
   if (newFolderName.isEmpty) {
     return "Folder name cannot be empty".tl;
   } else if (newFolderName.length > 50) {
     return "Folder name is too long".tl;
-  } else if (folders.contains(newFolderName)) {
+  } else if (taken) {
     return "Folder already exists".tl;
+  } else if (LocalFavoritesManager.isReservedFolderName(newFolderName)) {
+    return "This name is reserved".tl;
   }
   return null;
 }
 
 void addFavorite(List<Comic> comics) {
+  if (comics.isEmpty) return;
+  if (comics.length == 1) {
+    final comic = comics.single;
+    final type = ComicType.fromKey(comic.sourceKey);
+    final source = type.comicSource;
+    final manager = LocalFavoritesManager();
+    showDialog(
+      context: App.rootContext,
+      builder: (context) => Dialog(
+        insetPadding: const EdgeInsets.all(16),
+        clipBehavior: Clip.antiAlias,
+        child: SizedBox(
+          width: 520,
+          height: 600,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 8, 8, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        "Favorite".tl,
+                        style: Theme.of(context).textTheme.titleLarge,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: "Close".tl,
+                      onPressed: context.pop,
+                      icon: const Icon(Icons.close),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: ComicFavoriteList(
+                  cid: comic.id,
+                  type: type,
+                  isFavorite: null,
+                  onFavorite: (_, __) {},
+                  favoriteItem: FavoriteItem(
+                    id: comic.id,
+                    name: comic.title,
+                    coverPath: comic.cover,
+                    author: comic.subtitle ?? '',
+                    type: type,
+                    tags: comic.tags ?? [],
+                  ),
+                  comicSource: source,
+                  hasNetwork: source?.favoriteData != null && source!.isLogged,
+                  localFolders: manager.folderNames,
+                  added: manager.find(comic.id, type),
+                  closeOnFavorite: false,
+                  favoriteId: comic.favoriteId,
+                ),
+              ),
+              const Divider(height: 1),
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: FilledButton(
+                    onPressed: context.pop,
+                    child: Text("Done".tl),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    return;
+  }
   var folders = LocalFavoritesManager().folderNames;
 
   showDialog(
@@ -90,14 +254,19 @@ void addFavorite(List<Comic> comics) {
         selectedFolder = folders.isNotEmpty ? folders.first : null;
       }
 
+      var tree = LocalFavoritesManager().folderTree;
+      var labels = folders.map(tree.pathLabel).toList();
+
       return StatefulBuilder(builder: (context, setState) {
         return ContentDialog(
           title: "Select a folder".tl,
           content: ListTile(
             title: Text("Folder".tl),
             trailing: Select(
-              current: selectedFolder,
-              values: folders,
+              current: selectedFolder == null
+                  ? null
+                  : tree.pathLabel(selectedFolder!),
+              values: labels,
               minWidth: 112,
               onTap: (v) {
                 setState(() {
@@ -145,131 +314,56 @@ void addFavorite(List<Comic> comics) {
   );
 }
 
-Future<List<FavoriteItem>> updateComicsInfo(String folder) async {
-  var comics = LocalFavoritesManager().getFolderComics(folder);
-
-  Future<void> updateSingleComic(int index) async {
-    int retry = 3;
-
-    while (true) {
-      try {
-        var c = comics[index];
-        var comicSource = c.type.comicSource;
-        if (comicSource == null) return;
-
-        var newInfo = (await comicSource.loadComicInfo!(c.id)).data;
-
-        var newTags = <String>[];
-        for (var entry in newInfo.tags.entries) {
-          const shouldIgnore = ['author', 'artist', 'time'];
-          var namespace = entry.key;
-          if (shouldIgnore.contains(namespace.toLowerCase())) {
-            continue;
-          }
-          for (var tag in entry.value) {
-            newTags.add("$namespace:$tag");
-          }
-        }
-
-        comics[index] = FavoriteItem(
-          id: c.id,
-          name: newInfo.title,
-          coverPath: newInfo.cover,
-          author: newInfo.subTitle ??
-              newInfo.tags['author']?.firstOrNull ??
-              c.author,
-          type: c.type,
-          tags: newTags,
-        );
-
-        LocalFavoritesManager().updateInfo(folder, comics[index]);
-        return;
-      } catch (e) {
-        retry--;
-        if (retry == 0) {
-          rethrow;
-        }
-        continue;
-      }
-    }
-  }
-
-  var finished = ValueNotifier(0);
-
-  var errors = 0;
-
-  var index = 0;
-
-  bool isCanceled = false;
-
-  showDialog(
-    context: App.rootContext,
-    builder: (context) {
-      return ValueListenableBuilder(
-        valueListenable: finished,
-        builder: (context, value, child) {
-          var isFinished = value == comics.length;
-          return ContentDialog(
-            title: isFinished ? "Finished".tl : "Updating".tl,
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const SizedBox(height: 4),
-                LinearProgressIndicator(
-                  value: value / comics.length,
-                ),
-                const SizedBox(height: 4),
-                Text("$value/${comics.length}"),
-                const SizedBox(height: 4),
-                if (errors > 0) Text("Errors: $errors"),
-              ],
-            ).paddingHorizontal(16),
-            actions: [
-              Button.filled(
-                color: isFinished ? null : context.colorScheme.error,
-                onPressed: () {
-                  isCanceled = true;
-                  context.pop();
-                },
-                child: isFinished ? Text("OK".tl) : Text("Cancel".tl),
-              ),
-            ],
-          );
-        },
-      );
-    },
-  ).then((_) {
-    isCanceled = true;
-  });
-
-  while (index < comics.length) {
-    var futures = <Future>[];
-    const maxConcurrency = 4;
-
-    if (isCanceled) {
-      return comics;
-    }
-
-    for (var i = 0; i < maxConcurrency; i++) {
-      if (index + i >= comics.length) break;
-      futures.add(updateSingleComic(index + i).then((v) {
-        finished.value++;
-      }, onError: (_) {
-        errors++;
-        finished.value++;
-      }));
-    }
-
-    await Future.wait(futures);
-    index += maxConcurrency;
-  }
-
-  return comics;
+Future<void> updateComicsInfo(BuildContext context, String folder) {
+  final manager = HistoryRefreshTaskManager.instance;
+  final task = manager.startFavoriteFolder(folder);
+  return showDialog<void>(
+    context: context,
+    builder: (context) => ListenableBuilder(
+      listenable: manager,
+      builder: (context, _) => ContentDialog(
+        title: "Update Comics Info".tl,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            LinearProgressIndicator(
+              value: task.isRunning && task.total == 0 ? null : task.progress,
+            ),
+            const SizedBox(height: 8),
+            Text("${task.checked}/${task.total}"),
+            if (task.failed > 0) Text("${'Failed'.tl} · ${task.failed}"),
+            if (task.errors.isNotEmpty && task.checked == 0)
+              Text(task.errors.first),
+          ],
+        ).paddingHorizontal(16),
+        actions: [
+          if (task.isRunning) ...[
+            TextButton(
+              onPressed: () {
+                manager.cancel(task.id);
+                Navigator.pop(context);
+              },
+              child: Text("Cancel".tl),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text("Background".tl),
+            ),
+          ] else
+            FilledButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text("OK".tl),
+            ),
+        ],
+      ),
+    ),
+  );
 }
 
-Future<void> sortFolders() async {
-  var folders = LocalFavoritesManager().folderNames;
+/// Reorders the subfolders of [parent] (null for the top level).
+Future<void> sortFolders([String? parent]) async {
+  var folders = [...LocalFavoritesManager().folderTree.childrenOf(parent)];
 
   await showPopUpWidget(
     App.rootContext,
@@ -310,7 +404,7 @@ Future<void> sortFolders() async {
     }),
   );
 
-  LocalFavoritesManager().updateOrder(folders);
+  LocalFavoritesManager().reorderFolders(parent, folders);
 }
 
 Future<void> importNetworkFolder(

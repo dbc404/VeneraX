@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_7zip/flutter_7zip.dart';
+import 'package:flutter_saf/flutter_saf.dart' show AndroidFile;
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
@@ -10,6 +11,7 @@ import 'package:venera/utils/ext.dart';
 import 'package:venera/utils/file_type.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/comic_metadata_resolver.dart';
+import 'package:venera/utils/pdf_import.dart';
 import 'package:zip_flutter/zip_flutter.dart';
 
 class ComicMetaData {
@@ -91,13 +93,25 @@ abstract class CBZ {
   }
 
   static Future<void> extractArchive(File file, Directory out) async {
-    var fileType = await checkType(file);
-    if (fileType.mime == 'application/zip') {
-      await ZipFile.openAndExtractAsync(file.path, out.path, 4);
-    } else if (fileType.mime == "application/x-7z-compressed") {
-      await SZArchive.extractIsolates(file.path, out.path, 4);
-    } else {
-      throw Exception('Unsupported archive type');
+    Directory? staging;
+    try {
+      if (file is AndroidFile) {
+        // Native extractors need a filesystem path outside the SAF provider.
+        staging = await Directory(App.cachePath).createTemp('cbz_source_');
+        final local = staging.joinFile('archive');
+        await copyFileStreaming(file, local);
+        file = local;
+      }
+      final fileType = await checkType(file);
+      if (fileType.mime == 'application/zip') {
+        await ZipFile.openAndExtractAsync(file.path, out.path, 4);
+      } else if (fileType.mime == "application/x-7z-compressed") {
+        await SZArchive.extractIsolates(file.path, out.path, 4);
+      } else {
+        throw Exception('Unsupported archive type');
+      }
+    } finally {
+      await staging?.deleteIgnoreError(recursive: true);
     }
   }
 
@@ -122,7 +136,17 @@ abstract class CBZ {
     return _imageExts.contains(name.substring(dot + 1).toLowerCase());
   }
 
-  static bool _isImage(File f) => isImageName(f.name);
+  static bool _isImage(File f) => !f.name.startsWith('._') && isImageName(f.name);
+
+  static bool isImportFile(File file) {
+    final ext = file.extension.toLowerCase();
+    return !file.name.startsWith('._') && (archiveExts.contains(ext) || ext == 'pdf');
+  }
+
+  static List<FileSystemEntity> _entries(Directory dir) => dir.listSync()
+      .where((item) => item.name != '__MACOSX' && item.name != '.DS_Store' &&
+          !item.name.startsWith('._'))
+      .toList();
 
   /// Images directly inside [dir], in natural order.
   static List<File> _imagesIn(Directory dir) {
@@ -133,7 +157,6 @@ abstract class CBZ {
 
   /// `2.jpg` before `10.jpg`, and case-insensitive elsewhere. Archives written
   /// by other tools rarely zero-pad, so a plain string sort scrambles pages.
-  @visibleForTesting
   static int naturalCompare(String a, String b) {
     final ra = RegExp(r'\d+|\D+').allMatches(a).map((m) => m[0]!).toList();
     final rb = RegExp(r'\d+|\D+').allMatches(b).map((m) => m[0]!).toList();
@@ -151,7 +174,7 @@ abstract class CBZ {
   /// pages sit under `<name>/` (or `<name>/<name>/`) is treated as flat.
   static Directory _unwrap(Directory dir) {
     for (var i = 0; i < 8; i++) {
-      var entries = dir.listSync();
+      var entries = _entries(dir);
       if (entries.length != 1 || entries.first is! Directory) return dir;
       dir = entries.first as Directory;
     }
@@ -161,7 +184,20 @@ abstract class CBZ {
   /// Imports every comic contained in [file]. Usually one, but an archive that
   /// bundles several comics (each in its own subdirectory, or nested archives)
   /// yields one entry per comic instead of failing as "no images".
-  static Future<List<LocalComic>> importAll(File file) async {
+  static Future<List<LocalComic>> importAll(
+    File file, {
+    void Function(String name, double progress)? onPdfProgress,
+    void Function(Object error)? onFailure,
+  }) async {
+    if (file.extension.toLowerCase() == 'pdf') {
+      final comic = await importPdfComic(
+        file,
+        localPath: LocalManager().path,
+        cachePath: App.cachePath,
+        onProgress: (progress) => onPdfProgress?.call(file.name, progress),
+      );
+      return [comic];
+    }
     var cache = Directory(
       FilePath.join(
         App.cachePath,
@@ -176,7 +212,7 @@ abstract class CBZ {
       var fallbackTitle = file.name.contains('.')
           ? file.name.substring(0, file.name.lastIndexOf('.'))
           : file.name;
-      return await _importDir(root, fallbackTitle);
+      return await _importDir(root, fallbackTitle, onPdfProgress, onFailure);
     } finally {
       await cache.deleteIgnoreError(recursive: true);
     }
@@ -187,13 +223,15 @@ abstract class CBZ {
   static Future<List<LocalComic>> _importDir(
     Directory dir,
     String fallbackTitle,
+    void Function(String name, double progress)? onPdfProgress,
+    void Function(Object error)? onFailure,
   ) async {
-    var entries = dir.listSync();
+    var entries = _entries(dir);
     var subDirs = entries.whereType<Directory>().toList()
       ..sort((a, b) => naturalCompare(a.name, b.name));
-    var nestedArchives = entries
+    final nestedFiles = entries
         .whereType<File>()
-        .where((e) => archiveExts.contains(e.extension.toLowerCase()))
+        .where(isImportFile)
         .toList()
       ..sort((a, b) => naturalCompare(a.name, b.name));
     var rootImages = _imagesIn(dir);
@@ -202,6 +240,7 @@ abstract class CBZ {
     // Pages at this level, or metadata describing this level: one comic, whose
     // chapters are the subdirectories when it has any. Let failures propagate —
     // there is a single comic here, so its error is the archive's error.
+    final result = <LocalComic>[];
     if (rootImages.isNotEmpty || metaData != null) {
       var comic = await _importSingle(
         dir,
@@ -209,27 +248,31 @@ abstract class CBZ {
         rootImages,
         subDirs,
       );
-      if (comic != null) return [comic];
+      if (comic != null) result.add(comic);
     }
 
     // Otherwise every subdirectory and every nested archive is its own comic.
     // A failing member is skipped so it can't take the rest of the batch down.
-    var result = <LocalComic>[];
-    for (var sub in subDirs) {
-      try {
-        result.addAll(await _importDir(_unwrap(sub), sub.name));
-      } catch (e, s) {
-        Log.error('Import Comic', e.toString(), s);
+    if (result.isEmpty) {
+      for (final sub in subDirs) {
+        try {
+          result.addAll(await _importDir(_unwrap(sub), sub.name, onPdfProgress, onFailure));
+        } catch (e, s) {
+          Log.error('Import Comic', e.toString(), s);
+          onFailure?.call(e);
+        }
       }
     }
-    for (var nested in nestedArchives) {
+    for (final nested in nestedFiles) {
       try {
-        result.addAll(await importAll(nested));
+        result.addAll(await importAll(nested,
+            onPdfProgress: onPdfProgress, onFailure: onFailure));
       } catch (e, s) {
         Log.error('Import Comic', e.toString(), s);
+        onFailure?.call(e);
       }
     }
-    if (result.isEmpty && subDirs.isEmpty && nestedArchives.isEmpty) {
+    if (result.isEmpty && subDirs.isEmpty && nestedFiles.isEmpty) {
       throw Exception('No images found in the archive');
     }
     return result;
@@ -336,15 +379,16 @@ abstract class CBZ {
     );
   }
 
-  /// Whether every chapter range stays inside a page list of [total] entries.
-  /// A mismatch means the metadata does not describe this archive's pages, and
-  /// slicing by it would throw.
+  /// Whether chapter ranges cover every page exactly once and in order.
+  /// Invalid or older overlapping ranges fall back to the full flat page list.
   @visibleForTesting
   static bool rangesFit(List<ComicChapter> chapters, int total) {
+    var nextPage = 1;
     for (var c in chapters) {
-      if (c.start < 1 || c.end < c.start || c.end > total) return false;
+      if (c.start != nextPage || c.end < c.start || c.end > total) return false;
+      nextPage = c.end + 1;
     }
-    return true;
+    return nextPage == total + 1;
   }
 
   static Future<void> _copyPages(List<File> pages, Directory dest) async {
@@ -397,13 +441,13 @@ abstract class CBZ {
             comic.comicType,
             c,
           );
-          allImages.addAll(images);
           var chapter = ComicChapter(
             title: chapterName!,
-            start: chapters.length + 1,
-            end: chapters.length + images.length,
+            start: allImages.length + 1,
+            end: allImages.length + images.length,
           );
           chapters.add(chapter);
+          allImages.addAll(images);
         }
         int i = 1;
         for (var image in allImages) {

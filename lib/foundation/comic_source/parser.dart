@@ -58,10 +58,30 @@ class ComicSourceParser {
 
   String? _name;
 
-  Future<ComicSource> createAndParse(String js, String fileName) async {
-    if (!fileName.endsWith("js")) {
-      fileName = "$fileName.js";
+  /// Normalizes [nameOrUrl] into a file name that is safe to write as a source
+  /// script. Accepts either a bare file name or a download URL: only the last
+  /// path segment survives and a query string is dropped. Source lists often
+  /// declare `fileName` with a query attached (an access token, a cache
+  /// buster); `?` is not a legal path character on every platform, so keeping
+  /// it made the script fail to write, and a token does not belong in a file
+  /// name anyway. The `.js` suffix is enforced because the startup scan only
+  /// picks up files that carry it.
+  static String scriptFileName(String nameOrUrl) {
+    var name = nameOrUrl.split('?').first.split('#').first;
+    var segments = name.split(RegExp(r'[/\\]')).where((e) => e.isNotEmpty);
+    name = segments.isEmpty ? '' : segments.last;
+    name = name.replaceAll(RegExp(r'[<>:"|?*]'), '_').trim();
+    if (name.isEmpty || name == '.js') {
+      name = 'source';
     }
+    if (!name.endsWith('.js')) {
+      name = '$name.js';
+    }
+    return name;
+  }
+
+  Future<ComicSource> createAndParse(String js, String fileName) async {
+    fileName = scriptFileName(fileName);
     var file = File(FilePath.join(App.dataPath, "comic_source", fileName));
     if (file.existsSync()) {
       int i = 0;
@@ -135,6 +155,7 @@ class ComicSourceParser {
 
     JsEngine().runCode("""
       ComicSource.sources.$_key = this['temp'];
+      void 0;
     """);
 
     // Fix broken isAppVersionAfter comparison in source scripts.
@@ -198,11 +219,13 @@ class ComicSourceParser {
 
     await source.loadData();
 
-    if (_checkExists("init")) {
+    if (!App.isBackgroundTask && _checkExists("init")) {
       unawaited(
         Future.delayed(const Duration(milliseconds: 50), () async {
+          // A reload may have replaced this source before its delayed init.
+          if (!identical(ComicSource.find(source.key), source)) return;
           try {
-            final result = JsEngine().runCode("ComicSource.sources.$_key.init()");
+            final result = JsEngine().runCode("ComicSource.sources.${source.key}.init()");
             if (result is Future) {
               await result;
             }
@@ -827,6 +850,15 @@ class ComicSourceParser {
         var res = await JsEngine().runCode("""
           ComicSource.sources.$_key.comic.loadEp(${jsonEncode(id)}, ${jsonEncode(ep)})
         """);
+        if (res is! Map<String, dynamic>) {
+          throw "Invalid data:\nExpected: Map\nGot: ${res.runtimeType}";
+        }
+        if (!res.containsKey("images")) {
+          throw "Invalid data: missing 'images' field";
+        }
+        if (res["images"] is! List) {
+          throw "Invalid data:\nExpected images to be List\nGot: ${res["images"].runtimeType}";
+        }
         return Res(List.from(res["images"]));
       } catch (e, s) {
         Log.error("Network", "$e\n$s");

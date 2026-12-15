@@ -1,9 +1,8 @@
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
-import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
-import 'package:venera/utils/io.dart';
+import 'package:venera/foundation/comic_cover_store.dart';
 
 /// How a collection lays out the chapters of its members.
 enum CollectionDisplayMode {
@@ -17,6 +16,15 @@ enum CollectionDisplayMode {
 
   static CollectionDisplayMode fromName(String? name) =>
       name == tabs.name ? tabs : flat;
+}
+
+/// How the members of a collection are presented on its detail page.
+enum CollectionDetailDisplayMode {
+  chapters,
+  covers;
+
+  static CollectionDetailDisplayMode fromName(String? name) =>
+      name == covers.name ? covers : chapters;
 }
 
 /// One member comic of a collection: a reference into some other source, plus
@@ -50,6 +58,9 @@ class CollectionMember {
   String get label => displayName.trim().isNotEmpty
       ? displayName.trim()
       : (cachedTitle.trim().isNotEmpty ? cachedTitle.trim() : comicId);
+
+  String get coverReference =>
+      ComicCoverStore.reference(sourceKey, comicId) ?? cachedCover.trim();
 
   /// Identity within a collection. Two different sources may well use the same
   /// comic id, so membership is keyed on the pair.
@@ -123,7 +134,8 @@ class ComicCollection {
     final c = customCover.trim();
     if (c.isNotEmpty) return ComicCollectionStore.resolveCover(c);
     for (final m in members) {
-      if (m.cachedCover.trim().isNotEmpty) return m.cachedCover.trim();
+      final cover = m.coverReference;
+      if (cover.isNotEmpty) return ComicCollectionStore.resolveCover(cover);
     }
     return '';
   }
@@ -132,9 +144,13 @@ class ComicCollection {
   /// cover is the user's own. Image loading needs it: fetching that cover may
   /// require the member source's auth headers.
   CollectionMember? get coverOwner {
-    if (customCover.trim().isNotEmpty) return null;
+    final selected = customCover.trim();
+    if (selected.isNotEmpty) {
+      if (selected.startsWith(ComicCollectionStore.localCoverScheme)) return null;
+      return members.where((member) => member.cachedCover == selected).firstOrNull;
+    }
     for (final m in members) {
-      if (m.cachedCover.trim().isNotEmpty) return m;
+      if (m.coverReference.isNotEmpty) return m;
     }
     return null;
   }
@@ -211,6 +227,24 @@ abstract class ComicCollectionStore {
 
   static const settingsKey = 'comicCollections';
 
+  /// Global detail presentation shared by every collection. It is stored in
+  /// settings (rather than a collection payload) so one switch updates all
+  /// collection details and travels through WebDAV as one preference.
+  static const detailDisplayModeSettingsKey =
+      'comicCollectionDetailDisplayMode';
+
+  static CollectionDetailDisplayMode get detailDisplayMode =>
+      CollectionDetailDisplayMode.fromName(
+        appdata.settings[detailDisplayModeSettingsKey]?.toString(),
+      );
+
+  static void setDetailDisplayMode(CollectionDetailDisplayMode mode) {
+    if (detailDisplayMode == mode) return;
+    appdata.settings[detailDisplayModeSettingsKey] = mode.name;
+    appdata.saveData();
+    notifyChanged();
+  }
+
   static const sourceKeyPrefix = 'comic_collection_';
 
   /// Directory (under the app's data path) holding covers picked from a file.
@@ -231,9 +265,8 @@ abstract class ComicCollectionStore {
   /// borrowed member covers and plain URLs are unaffected.
   static String resolveCover(String stored) {
     if (!stored.startsWith(localCoverScheme)) return stored;
-    final name = stored.substring(localCoverScheme.length);
-    if (name.isEmpty) return '';
-    return 'file://${FilePath.join(App.dataPath, coverDirName, name)}';
+    final file = ComicCoverStore.fileFor(stored);
+    return file == null ? '' : 'file://${file.path}';
   }
 
   /// Whether [key] belongs to a collection. Used to hide these built-in sources
@@ -285,6 +318,37 @@ abstract class ComicCollectionStore {
   /// Collections that already hold the given comic.
   static List<ComicCollection> containing(String sourceKey, String comicId) =>
       all().where((c) => c.contains(sourceKey, comicId)).toList();
+
+  /// Whether the comic sits in at least one collection.
+  static bool isMember(String sourceKey, String comicId) =>
+      _memberRefKeys().contains('$sourceKey/$comicId');
+
+  static Object? _memberKeysSource;
+
+  static Set<String>? _memberKeys;
+
+  /// Ref keys of every comic filed into any collection.
+  ///
+  /// Memoised because comic tiles ask once per build and parsing the whole
+  /// payload per tile is visible while scrolling a grid. Keyed on the identity
+  /// of the stored list rather than invalidated from [_write]: a sync download
+  /// or backup restore swaps the settings map without passing through here, and
+  /// an identity check catches that as well. Nothing mutates the stored list in
+  /// place — [_write] always assigns a freshly built one.
+  static Set<String> _memberRefKeys() {
+    final raw = appdata.settings[settingsKey];
+    final cached = _memberKeys;
+    if (cached != null && identical(raw, _memberKeysSource)) return cached;
+    final keys = <String>{};
+    for (final c in all()) {
+      for (final m in c.members) {
+        keys.add(m.refKey);
+      }
+    }
+    _memberKeysSource = raw;
+    _memberKeys = keys;
+    return keys;
+  }
 
   /// Creates a collection. Members that are themselves collections are dropped.
   static ComicCollection create({

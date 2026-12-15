@@ -78,6 +78,11 @@ class NaviPaneState extends State<NaviPane>
     widget.onPageChanged?.call(value);
   }
 
+  bool get _shouldReturnHome =>
+      App.isMobile &&
+      currentPage != 0 &&
+      appdata.settings['returnToHomeOnBack'] == true;
+
   void Function()? mainViewUpdateHandler;
 
   late AnimationController controller;
@@ -177,9 +182,11 @@ class NaviPaneState extends State<NaviPane>
     onRebuild(context);
     // Aspect-scoped reads: the shell must not rebuild on every keyboard
     // inset frame (#107), so avoid a full MediaQuery.of subscription here.
+    // Keep Android portrait content full width beside back-gesture regions.
     final sideInsets =
-        (App.isMobile &&
-            MediaQuery.orientationOf(context) == Orientation.landscape)
+        (App.isIOS ||
+            (App.isAndroid &&
+                MediaQuery.orientationOf(context) == Orientation.landscape))
         ? EdgeInsets.only(
             left: math.max(
               MediaQuery.viewPaddingOf(context).left,
@@ -192,11 +199,9 @@ class NaviPaneState extends State<NaviPane>
           )
         : EdgeInsets.zero;
     return _NaviPopScope(
-      action: () {
-        if (App.mainNavigatorKey!.currentState!.canPop()) {
-          App.mainNavigatorKey!.currentState!.maybePop();
-        } else {
-          SystemNavigator.pop();
+      action: () async {
+        if (!await Navigator.of(context).maybePop() && mounted) {
+          await SystemNavigator.pop();
         }
       },
       popGesture: App.isIOS && context.width >= changePoint,
@@ -222,7 +227,19 @@ class NaviPaneState extends State<NaviPane>
             ],
           );
           if (sideInsets != EdgeInsets.zero) {
-            content = Padding(padding: sideInsets, child: content);
+            final paneContent = content;
+            content = Padding(
+              padding: sideInsets,
+              // Keep keyboard-inset subscriptions outside the shell builder.
+              child: Builder(
+                builder: (context) => MediaQuery.removeViewPadding(
+                  context: context,
+                  removeLeft: true,
+                  removeRight: true,
+                  child: paneContent,
+                ),
+              ),
+            );
           }
           return content;
         },
@@ -233,14 +250,21 @@ class NaviPaneState extends State<NaviPane>
   Widget buildMainView() {
     return HeroControllerScope(
       controller: MaterialApp.createMaterialHeroController(),
-      child: PopScope(
-        canPop: _canPop,
-        onPopInvokedWithResult: (didPop, result) {
-          if (didPop) {
-            return;
-          }
-          widget.navigatorKey.currentState?.maybePop(result);
-        },
+      child: ListenableBuilder(
+        listenable: appdata.settings,
+        builder: (context, child) => PopScope<Object?>(
+          canPop: _canPop && !_shouldReturnHome,
+          onPopInvokedWithResult: (didPop, result) async {
+            if (didPop) return;
+            final handled = await widget.navigatorKey.currentState?.maybePop(
+              result,
+            );
+            if (handled == false && mounted && _shouldReturnHome) {
+              updatePage(0);
+            }
+          },
+          child: child!,
+        ),
         child: NotificationListener<NavigationNotification>(
           onNotification: (NavigationNotification notification) {
             final bool nextCanPop = !notification.canHandlePop;
@@ -249,7 +273,8 @@ class NaviPaneState extends State<NaviPane>
                 _canPop = nextCanPop;
               });
             }
-            return false;
+            // The outer route reports whether the nested page or tab handles Back.
+            return true;
           },
           child: Navigator(
             observers: [widget.observer],

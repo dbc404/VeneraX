@@ -17,15 +17,39 @@ const double _kMinFlingVelocity = 1.0;
 /// back closed) must NOT be stolen by the page back gesture, so over a swipe
 /// region the back gesture is only allowed from the screen's left edge. This
 /// lets left-swipe-to-favorite and right-swipe-to-go-back coexist.
+///
+/// [active] is read when the back gesture decides, so a region can claim
+/// horizontal drags only part of the time (e.g. while a reader image is
+/// zoomed and a drag pans it). Null means always active.
 class SwipeRegionMarker extends SingleChildRenderObjectWidget {
-  const SwipeRegionMarker({super.key, required Widget super.child});
+  const SwipeRegionMarker({
+    super.key,
+    this.active,
+    required Widget super.child,
+  });
+
+  final bool Function()? active;
 
   @override
   RenderSwipeRegionMarker createRenderObject(BuildContext context) =>
-      RenderSwipeRegionMarker();
+      RenderSwipeRegionMarker(active: active);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    RenderSwipeRegionMarker renderObject,
+  ) {
+    renderObject.active = active;
+  }
 }
 
-class RenderSwipeRegionMarker extends RenderProxyBox {}
+class RenderSwipeRegionMarker extends RenderProxyBox {
+  RenderSwipeRegionMarker({this.active});
+
+  bool Function()? active;
+
+  bool get isActive => active?.call() ?? true;
+}
 
 class AppPageRoute<T> extends PageRoute<T> with _AppRouteTransitionMixin {
   /// Construct a MaterialPageRoute whose contents are defined by [builder].
@@ -310,6 +334,7 @@ class _IOSBackGestureDetectorState extends State<IOSBackGestureDetector> {
     _recognizer = _BackSwipeRecognizer(
       debugOwner: this,
       gestureWidth: widget.gestureWidth,
+      isEnabled: () => widget.enabledCallback(),
       isPointerInHorizontal: _isPointerInHorizontalScrollable,
       onStart: _handleDragStart,
       onUpdate: _handleDragUpdate,
@@ -326,18 +351,20 @@ class _IOSBackGestureDetectorState extends State<IOSBackGestureDetector> {
 
   @override
   Widget build(BuildContext context) {
-    return RawGestureDetector(
-      behavior: HitTestBehavior.translucent,
-      gestures: {
-        _BackSwipeRecognizer:
-            GestureRecognizerFactoryWithHandlers<_BackSwipeRecognizer>(
-              () => _recognizer,
-              (instance) {
-                instance.gestureWidth = widget.gestureWidth;
-              },
-            ),
-      },
-      child: widget.child,
+    _recognizer.gestureWidth = widget.gestureWidth;
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        widget.child,
+        Positioned.fill(
+          // Check swipe ownership before child drags can hide their viewports.
+          // The translucent listener still lets taps and scrolls reach them.
+          child: Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: _recognizer.addPointer,
+          ),
+        ),
+      ],
     );
   }
 
@@ -357,9 +384,10 @@ class _IOSBackGestureDetectorState extends State<IOSBackGestureDetector> {
       // from the true left edge over it, instead of stealing the swipe-back-to-
       // close drag and popping the page.
       if (target is RenderSwipeRegionMarker) {
-        return true;
-      }
-      if (target is RenderViewport) {
+        if (target.isActive) {
+          return true;
+        }
+      } else if (target is RenderViewport) {
         if (target.axisDirection == AxisDirection.left ||
             target.axisDirection == AxisDirection.right) {
           return true;
@@ -431,6 +459,7 @@ class _IOSBackGestureDetectorState extends State<IOSBackGestureDetector> {
 
 class _BackSwipeRecognizer extends OneSequenceGestureRecognizer {
   _BackSwipeRecognizer({
+    required this.isEnabled,
     required this.isPointerInHorizontal,
     required this.gestureWidth,
     required this.onStart,
@@ -440,6 +469,7 @@ class _BackSwipeRecognizer extends OneSequenceGestureRecognizer {
     super.debugOwner,
   });
 
+  final bool Function() isEnabled;
   final bool Function(Offset globalPosition) isPointerInHorizontal;
   double gestureWidth;
   final ValueSetter<DragStartDetails> onStart;
@@ -447,9 +477,9 @@ class _BackSwipeRecognizer extends OneSequenceGestureRecognizer {
   final ValueSetter<DragEndDetails> onEnd;
   final VoidCallback onCancel;
 
+  int? _pointer;
   Offset? _startGlobal;
   bool _accepted = false;
-  bool _startedInHorizontal = false;
   bool _startedNearLeftEdge = false;
 
   VelocityTracker? _velocityTracker;
@@ -458,11 +488,12 @@ class _BackSwipeRecognizer extends OneSequenceGestureRecognizer {
 
   @override
   void addPointer(PointerDownEvent event) {
+    if (_pointer != null || !isEnabled()) return;
+    _pointer = event.pointer;
     startTrackingPointer(event.pointer);
     _startGlobal = event.position;
     _accepted = false;
 
-    _startedInHorizontal = isPointerInHorizontal(event.position);
     _startedNearLeftEdge = event.position.dx <= gestureWidth;
 
     _velocityTracker = VelocityTracker.withKind(event.kind);
@@ -471,6 +502,7 @@ class _BackSwipeRecognizer extends OneSequenceGestureRecognizer {
 
   @override
   void handleEvent(PointerEvent event) {
+    if (event.pointer != _pointer) return;
     if (event is PointerMoveEvent || event is PointerUpEvent) {
       _velocityTracker?.addPosition(event.timeStamp, event.position);
     }
@@ -486,10 +518,14 @@ class _BackSwipeRecognizer extends OneSequenceGestureRecognizer {
 
         final isRight = dx > 0;
         final isHorizontal = dx.abs() > dy * 1.5;
+        // Hit-test now rather than on pointer down: a long-press zoom can turn
+        // the reader into a pan surface while the finger is still resting.
         final bool eligible =
-            _startedNearLeftEdge || (!_startedInHorizontal);
+            isRight &&
+            isHorizontal &&
+            (_startedNearLeftEdge || !isPointerInHorizontal(_startGlobal!));
 
-        if (isRight && isHorizontal && eligible) {
+        if (eligible) {
           _accepted = true;
           resolve(GestureDisposition.accepted);
           onStart(
@@ -500,9 +536,7 @@ class _BackSwipeRecognizer extends OneSequenceGestureRecognizer {
           );
         } else {
           resolve(GestureDisposition.rejected);
-          stopTrackingPointer(event.pointer);
-          _startGlobal = null;
-          _velocityTracker = null;
+          _reset();
         }
       }
 
@@ -518,13 +552,13 @@ class _BackSwipeRecognizer extends OneSequenceGestureRecognizer {
       }
     } else if (event is PointerUpEvent) {
       if (_accepted) {
-        final Velocity velocity =
-            _velocityTracker?.getVelocity() ?? Velocity.zero;
+        final velocity =
+            _velocityTracker?.getVelocity().pixelsPerSecond.dx ?? 0.0;
 
         onEnd(
           DragEndDetails(
-            velocity: velocity,
-            primaryVelocity: velocity.pixelsPerSecond.dx,
+            velocity: Velocity(pixelsPerSecond: Offset(velocity, 0)),
+            primaryVelocity: velocity,
           ),
         );
       }
@@ -538,19 +572,28 @@ class _BackSwipeRecognizer extends OneSequenceGestureRecognizer {
   }
 
   void _reset() {
-    stopTrackingPointer(0);
+    final pointer = _pointer;
+    _pointer = null;
     _accepted = false;
     _startGlobal = null;
-    _startedInHorizontal = false;
     _startedNearLeftEdge = false;
     _velocityTracker = null;
+    if (pointer != null) stopTrackingPointer(pointer);
+  }
+
+  @override
+  void rejectGesture(int pointer) {
+    // A scrollable may win before this recognizer sees the same move.
+    if (pointer == _pointer) _reset();
   }
 
   @override
   String get debugDescription => 'IOSBackSwipe';
 
   @override
-  void didStopTrackingLastPointer(int pointer) {}
+  void didStopTrackingLastPointer(int pointer) {
+    resolve(GestureDisposition.rejected);
+  }
 }
 
 class SlidePageTransitionBuilder extends PageTransitionsBuilder {

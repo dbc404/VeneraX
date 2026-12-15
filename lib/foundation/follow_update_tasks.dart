@@ -3,9 +3,14 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/background_keepalive.dart';
+import 'package:venera/foundation/background_follow_queue.dart';
 import 'package:venera/foundation/favorites.dart';
+import 'package:venera/foundation/follow_update_result.dart';
+import 'package:venera/foundation/follow_update_scope.dart';
 import 'package:venera/foundation/follow_updates.dart';
+import 'package:venera/foundation/session_guard.dart';
 import 'package:venera/utils/data_sync.dart';
+import 'package:venera/utils/translations.dart';
 
 enum FollowUpdateTaskStatus { running, completed, canceled, failed }
 
@@ -50,7 +55,7 @@ class FollowUpdateSourceProgress {
 class FollowUpdateTask {
   FollowUpdateTask({
     required this.id,
-    required this.folder,
+    required this.folders,
     required this.manual,
     required this.createdAt,
     required this.sources,
@@ -63,7 +68,10 @@ class FollowUpdateTask {
   });
 
   final String id;
-  final String folder;
+
+  /// Folders this check covers. A comic favorited in several of them is checked
+  /// once (see [dedupeFollowUpdateEntries]).
+  final List<String> folders;
   final bool manual;
   final DateTime createdAt;
   final Map<String, FollowUpdateSourceProgress> sources;
@@ -74,13 +82,18 @@ class FollowUpdateTask {
   int failed;
   DateTime? finishedAt;
 
+  Set<String>? updatedComicKeys = <String>{};
+
   bool get isRunning => status == FollowUpdateTaskStatus.running;
 
   double get progress => total == 0 ? 0 : checked / total;
 
+  /// Short label for the task list.
+  String get folderLabel => FollowUpdateScope.describeFolders(folders);
+
   Map<String, dynamic> toJson() => {
     'id': id,
-    'folder': folder,
+    'folders': folders,
     'manual': manual,
     'createdAt': createdAt.toIso8601String(),
     'finishedAt': finishedAt?.toIso8601String(),
@@ -94,9 +107,16 @@ class FollowUpdateTask {
 
   factory FollowUpdateTask.fromJson(Map<String, dynamic> json) {
     var sourceData = Map<String, dynamic>.from(json['sources'] ?? {});
+    // Records written before multi-folder support carry a single 'folder'.
+    var folders = json['folders'];
+    var legacyFolder = json['folder'];
     return FollowUpdateTask(
       id: json['id'] ?? '',
-      folder: json['folder'] ?? '',
+      folders: folders is List
+          ? folders.whereType<String>().toList()
+          : (legacyFolder is String && legacyFolder.isNotEmpty
+                ? [legacyFolder]
+                : <String>[]),
       manual: json['manual'] ?? false,
       createdAt: DateTime.tryParse(json['createdAt'] ?? '') ?? DateTime.now(),
       finishedAt: DateTime.tryParse(json['finishedAt'] ?? ''),
@@ -133,40 +153,79 @@ class FollowUpdateTaskManager with ChangeNotifier {
   /// Ids whose [_run] loop is currently executing, so resume/cancel can tell a
   /// restored-but-not-yet-running task apart from an actively running one.
   final _runningIds = <String>{};
+  final _systemScheduledIds = <String>{};
+  bool get hasPendingWork => _runningIds.isNotEmpty || currentTasks.isNotEmpty;
+  bool isExecuting(String id) => _runningIds.contains(id);
+  Future<void> waitForIdle() async {
+    if (_runningIds.isEmpty) return;
+    final done = Completer<void>();
+    void changed() {
+      if (_runningIds.isEmpty && !done.isCompleted) done.complete();
+    }
+
+    addListener(changed);
+    try {
+      await done.future;
+    } finally {
+      removeListener(changed);
+    }
+  }
+
   void Function(FollowUpdateTask task)? onTaskFinished;
 
-  FollowUpdateTask? startCheck(String folder, {required bool manual}) {
-    var existing = currentTasks
-        .where((task) => task.folder == folder && task.isRunning)
-        .firstOrNull;
+  /// Starts a check over [folders]. Only one check runs at a time: follow-update
+  /// scope is a single user-level setting now, so a second request while one is
+  /// running joins the running task instead of starting an overlapping one that
+  /// would write the same rows (see the cancel race in #4).
+  FollowUpdateTask? startCheck(
+    List<String> folders, {
+    required bool manual,
+    BackgroundFollowQueue? backgroundQueue,
+  }) {
+    if (folders.isEmpty) {
+      return null;
+    }
+    var existing = currentTasks.where((task) => task.isRunning).firstOrNull;
     if (existing != null) {
       return existing;
     }
+    // A cancelled task may still be draining its in-flight requests.
+    if (_runningIds.isNotEmpty) return null;
+    if (!manual && FollowUpdateScope.isAutomaticCheckDeferred()) return null;
 
     var task = FollowUpdateTask(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
-      folder: folder,
+      folders: List.of(folders),
       manual: manual,
       createdAt: DateTime.now(),
-      sources: _buildInitialSources(folder, ignoreCheckTime: manual),
+      sources: _buildInitialSources(folders, ignoreCheckTime: manual),
     );
     task.total = task.sources.values.fold(
       0,
       (sum, source) => sum + source.total,
     );
+    if (!manual && task.total == 0) return null;
+    if (backgroundQueue != null) _systemScheduledIds.add(task.id);
     currentTasks.insert(0, task);
     _saveActiveTasks();
     notifyListeners();
-    unawaited(_run(task, ignoreCheckTime: manual));
+    unawaited(
+      _run(task, ignoreCheckTime: manual, backgroundQueue: backgroundQueue),
+    );
     return task;
   }
 
-  void cancel(String id) {
-    _canceledIds.add(id);
+  void cancel(String id, {bool userInitiated = false}) {
     var task = currentTasks.where((t) => t.id == id).firstOrNull;
     if (task == null) {
       notifyListeners();
       return;
+    }
+    _canceledIds.add(id);
+    if (userInitiated && !task.manual) {
+      // Persist the decision together with the removal from active tasks.
+      appdata.implicitData[FollowUpdateScope.lastUserCancellationKey] =
+          DateTime.now().toUtc().toIso8601String();
     }
     task.status = FollowUpdateTaskStatus.canceled;
     // Remove from the active list immediately so the UI reflects the cancel at
@@ -184,11 +243,12 @@ class FollowUpdateTaskManager with ChangeNotifier {
     notifyListeners();
   }
 
-  /// Cancels any pending/running task for [folder] (used when the user changes
-  /// or disables the follow-updates folder — that is treated as an explicit
-  /// cancellation, so the old folder's task must not be resumed later).
+  /// Cancels any pending/running check that covers [folder] (used when the user
+  /// removes a folder from the follow-updates scope — that is treated as an
+  /// explicit cancellation, so the task must not be resumed later).
   void cancelForFolder(String folder) {
-    for (var task in currentTasks.where((t) => t.folder == folder).toList()) {
+    for (var task
+        in currentTasks.where((t) => t.folders.contains(folder)).toList()) {
       cancel(task.id);
     }
   }
@@ -197,6 +257,7 @@ class FollowUpdateTaskManager with ChangeNotifier {
     FollowUpdateTask task, {
     required bool ignoreCheckTime,
     bool resume = false,
+    BackgroundFollowQueue? backgroundQueue,
   }) async {
     if (_runningIds.contains(task.id)) {
       return;
@@ -207,11 +268,17 @@ class FollowUpdateTaskManager with ChangeNotifier {
       return;
     }
     _runningIds.add(task.id);
+    SessionGuard.begin('follow.check');
+    // Saved counters can lag committed checks after a hard kill. Do not present
+    // a resumed task's partial identities as a complete last-check result.
+    if (resume) task.updatedComicKeys = null;
     try {
-      await for (var progress in updateFolder(
-        task.folder,
+      _refreshKeepAlive(task);
+      await for (var progress in updateFolders(
+        task.folders,
         ignoreCheckTime,
         shouldCancel: () => _canceledIds.contains(task.id),
+        backgroundQueue: backgroundQueue,
         // Only on resume: skip comics whose last check is at or after this
         // task's creation time (i.e. already processed before the app was
         // killed), so it continues from the breakpoint. On a fresh run nothing
@@ -245,6 +312,7 @@ class FollowUpdateTaskManager with ChangeNotifier {
           if (progress.comicUpdated) {
             task.updated++;
             source.updated++;
+            task.updatedComicKeys?.add(comic.identityKey);
           }
           if (progress.errorMessage != null) {
             task.failed++;
@@ -264,6 +332,25 @@ class FollowUpdateTaskManager with ChangeNotifier {
       _progressNotifyTimer?.cancel();
       _progressNotifyTimer = null;
       _finalize(task);
+      if (task.status == FollowUpdateTaskStatus.completed) {
+        await FollowUpdateResult(
+          checkedAt: task.finishedAt ?? DateTime.now(),
+          updatedKeys: task.updatedComicKeys,
+          failed: task.failed,
+        ).save();
+      }
+      if (backgroundQueue == null &&
+          task.status == FollowUpdateTaskStatus.completed &&
+          task.updated > 0) {
+        unawaited(
+          BackgroundKeepAlive.instance.completeFollowUpdate(
+            formatTaskStatus(
+              title: 'Follow Updates'.tl,
+              detail: '@c updates'.tlParams({'c': task.updated.toString()}),
+            ),
+          ),
+        );
+      }
       onTaskFinished?.call(task);
       notifyListeners();
     }
@@ -291,8 +378,9 @@ class FollowUpdateTaskManager with ChangeNotifier {
   /// Idempotent.
   void _finalize(FollowUpdateTask task) {
     _canceledIds.remove(task.id);
-    _runningIds.remove(task.id);
+    if (_runningIds.remove(task.id)) SessionGuard.end('follow.check');
     _moveToHistory(task);
+    _systemScheduledIds.remove(task.id);
   }
 
   /// Moves a terminal task out of [currentTasks] into history and clears its
@@ -309,7 +397,8 @@ class FollowUpdateTaskManager with ChangeNotifier {
     }
     _saveActiveTasks();
     _saveHistory();
-    if (currentTasks.where((t) => t.isRunning).isEmpty) {
+    if (!_systemScheduledIds.contains(task.id) &&
+        currentTasks.where((t) => t.isRunning).isEmpty) {
       BackgroundKeepAlive.instance.remove(BackgroundKeepAlive.tagFollowUpdate);
     }
   }
@@ -338,29 +427,38 @@ class FollowUpdateTaskManager with ChangeNotifier {
   }
 
   void _refreshKeepAlive(FollowUpdateTask task) {
+    if (_systemScheduledIds.contains(task.id)) return;
     var detail = task.total == 0
         ? '${task.checked}'
         : '${task.checked}/${task.total}';
     BackgroundKeepAlive.instance.update(
       BackgroundKeepAlive.tagFollowUpdate,
-      formatTaskStatus(title: task.folder, detail: detail),
+      formatTaskStatus(title: 'Checking for updates...'.tl, detail: detail),
+      progress: task.total == 0
+          ? 0
+          : (task.checked * 100 ~/ task.total).clamp(0, 100),
     );
   }
 
+  /// Per-source totals for the progress card. Built from the same deduplicated
+  /// entry list the check itself walks, so a comic in two selected folders is
+  /// counted once and `total` matches what actually gets checked.
   Map<String, FollowUpdateSourceProgress> _buildInitialSources(
-    String folder, {
+    List<String> folders, {
     required bool ignoreCheckTime,
   }) {
     var result = <String, FollowUpdateSourceProgress>{};
-    for (var comic in LocalFavoritesManager().getComicsWithUpdatesInfo(
-      folder,
-    )) {
-      if (!ignoreCheckTime) {
-        var lastCheckTime = comic.lastCheckDateTime;
-        if (lastCheckTime != null &&
-            DateTime.now().difference(lastCheckTime).inDays < 1) {
-          continue;
-        }
+    var perFolder = <String, List<FavoriteItemWithUpdateInfo>>{};
+    for (var folder in folders) {
+      perFolder[folder] = LocalFavoritesManager().getComicsWithUpdatesInfo(
+        folder,
+      );
+    }
+    for (var entry in dedupeFollowUpdateEntries(perFolder)) {
+      var comic = entry.comic;
+      if (!ignoreCheckTime &&
+          !FollowUpdateScope.isDue(comic.lastAttemptDateTime)) {
+        continue;
       }
       result
           .putIfAbsent(
@@ -457,7 +555,7 @@ class FollowUpdateTaskManager with ChangeNotifier {
   /// Per-comic persistence rewrites the whole implicit-data file; on a large
   /// folder that's hundreds of writes per check, so cap it at one per second.
   /// Counters may lag disk by at most that second after a hard kill — resume
-  /// correctness is unaffected, it derives from each comic's last_check_time
+  /// correctness is unaffected, it derives from each comic's last attempt
   /// in the favorites database, not from these counters. Terminal states
   /// still persist immediately via [_saveActiveTasks].
   void _saveActiveTasksThrottled() {

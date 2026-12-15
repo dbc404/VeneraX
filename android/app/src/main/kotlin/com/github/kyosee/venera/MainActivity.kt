@@ -10,10 +10,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.activity.result.ActivityResultCallback
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContract
@@ -32,9 +34,20 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugins.GeneratedPluginRegistrant
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : FlutterFragmentActivity() {
+    private val rotationTransition = FlutterRotationTransition(this, { flutterEngine?.renderer })
+    private val comicFiles = mutableMapOf<String, ParcelFileDescriptor>()
+
+    override fun onDestroy() {
+        comicFiles.values.forEach { runCatching { it.close() } }
+        comicFiles.clear()
+        rotationTransition.dispose()
+        super.onDestroy()
+    }
+
     var volumeListen = VolumeListen()
     var listening = false
 
@@ -58,6 +71,11 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.decorView.post { rotationTransition.attach() }
+        // Crossfade fullscreen rotation instead of stretching the old reader frame.
+        window.attributes = window.attributes.apply {
+            rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_CROSSFADE
+        }
 
         if (intent?.action == Intent.ACTION_SEND) {
             if (intent.type == "text/plain") {
@@ -86,6 +104,9 @@ class MainActivity : FlutterFragmentActivity() {
     private fun handleNotificationRoute(intent: Intent?) {
         val route = intent?.getStringExtra(EXTRA_NOTIFICATION_ROUTE) ?: return
         intent.removeExtra(EXTRA_NOTIFICATION_ROUTE)
+        // Reopening from recents replays the task's last launch intent; that
+        // old tap (or launcher shortcut) must not navigate again.
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
         val handler = notificationRouteHandler
         if (handler != null) {
             handler.invoke(route)
@@ -129,7 +150,9 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        FollowUpdatesScheduler.registerUi(this, flutterEngine)
         GeneratedPluginRegistrant.registerWith(flutterEngine)
+        ReadingWidgets.register(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "venera/method_channel"
@@ -160,6 +183,15 @@ class MainActivity : FlutterFragmentActivity() {
                         else
                             onPickedDirectory(pickedDirectoryUri, res)
                     }
+                }
+
+                "getUpdatePackage" -> {
+                    // Store split installs cannot use a standalone APK delta.
+                    res.success(mapOf(
+                        "path" to applicationInfo.sourceDir,
+                        "split" to !applicationInfo.splitSourceDirs.isNullOrEmpty(),
+                        "abis" to android.os.Build.SUPPORTED_ABIS.toList(),
+                    ))
                 }
 
                 "installApk" -> {
@@ -202,6 +234,34 @@ class MainActivity : FlutterFragmentActivity() {
                     res.success(ok)
                 }
 
+                "setAppShortcuts" -> {
+                    val items = call.arguments as? List<*> ?: emptyList<Any>()
+                    val ok = runCatching { AppShortcuts.publish(this, items) }
+                        .onFailure { Log.w("Venera", "set app shortcuts failed: ${it.message}") }
+                        .getOrDefault(false)
+                    res.success(ok)
+                }
+
+                "readLastExit" -> {
+                    val withTrace = call.argument<Boolean>("trace") ?: false
+                    // A binder call and, with the trace, a read of up to half a megabyte.
+                    Thread {
+                        val exit = runCatching { ProcessExit.last(applicationContext, withTrace) }
+                            .onFailure { Log.w("Venera", "read last exit failed: ${it.message}") }
+                            .getOrNull()
+                        // The app's own record goes along once, with the exit itself.
+                        val result = if (withTrace) exit else {
+                            val uncaught = UncaughtExceptionRecord.take(applicationContext)
+                            when {
+                                exit != null -> exit + ("uncaught" to uncaught)
+                                uncaught != null -> mapOf("uncaught" to uncaught)
+                                else -> null
+                            }
+                        }
+                        runOnUiThread { res.success(result) }
+                    }.start()
+                }
+
                 else -> res.notImplemented()
             }
         }
@@ -233,8 +293,13 @@ class MainActivity : FlutterFragmentActivity() {
 
         val selectFileChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/select_file")
         selectFileChannel.setMethodCallHandler { req, res ->
-            val mimeType = req.arguments<String>()
-            openFile(res, mimeType!!)
+            if (req.method == "releaseComicFile") {
+                val descriptor = comicFiles.remove(req.arguments<String>())
+                runCatching { descriptor?.close() }
+                res.success(null)
+            } else {
+                openFile(res, req.arguments<String>()!!, req.method == "selectComicFile")
+            }
         }
 
         // 下载保活：Flutter 端经此通道按需拉起/停止前台服务，并协商通知权限。
@@ -368,6 +433,22 @@ class MainActivity : FlutterFragmentActivity() {
                         val ok = runCatching { openBatteryOptimizationSettings() }
                             .getOrDefault(false)
                         res.success(ok)
+                    }
+                    else -> res.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/eink")
+            .setMethodCallHandler { call, res ->
+                when (call.method) {
+                    "rippleSupported" -> res.success(EinkPanel.rippleSupported)
+                    "queueRipple" -> {
+                        val codes = (call.arguments as? List<*>)
+                            ?.mapNotNull { (it as? Number)?.toInt() }
+                        res.success(
+                            codes != null && codes.size == 4 &&
+                                EinkPanel.queueRipple(codes, this)
+                        )
                     }
                     else -> res.notImplemented()
                 }
@@ -645,7 +726,7 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
-    private fun openFile(result: MethodChannel.Result, mimeType: String) {
+    private fun openFile(result: MethodChannel.Result, mimeType: String, comic: Boolean) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
         intent.addCategory(Intent.CATEGORY_OPENABLE)
         intent.type = mimeType
@@ -668,6 +749,10 @@ class MainActivity : FlutterFragmentActivity() {
             val fileName = file.name
             if (fileName == null) {
                 result.success(null)
+                return@startContractForResult
+            }
+            if (comic && fileName.endsWith(".venera_comics", ignoreCase = true)) {
+                openComicArchive(uri, fileName, result)
                 return@startContractForResult
             }
             if(hasStoragePermission()) {
@@ -701,6 +786,48 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             }.start()
         }
+    }
+
+    private fun openComicArchive(uri: Uri, name: String, result: MethodChannel.Result) {
+        Thread {
+            val descriptor = runCatching { contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+            if (descriptor != null) {
+                val path = "/proc/self/fd/${descriptor.fd}"
+                val readable = runCatching {
+                    descriptor.statSize > 0 && RandomAccessFile(path, "r").use {
+                        it.seek(it.length() - 1)
+                        it.read() >= 0
+                    }
+                }.getOrDefault(false)
+                if (readable) {
+                    runOnUiThread {
+                        if (isDestroyed) {
+                            runCatching { descriptor.close() }
+                        } else {
+                            comicFiles[path] = descriptor
+                            result.success(mapOf("path" to path, "name" to name, "descriptor" to true))
+                        }
+                    }
+                    return@Thread
+                }
+                runCatching { descriptor.close() }
+            }
+            var temporary: File? = null
+            try {
+                val copy = File.createTempFile("comic_", ".venera_comics", cacheDir)
+                temporary = copy
+                requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                    copy.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
+                }
+                runOnUiThread {
+                    if (isDestroyed) copy.delete()
+                    else result.success(mapOf("path" to copy.path, "name" to name, "temporary" to true))
+                }
+            } catch (error: Exception) {
+                temporary?.delete()
+                result.error("copy error", error.message, null)
+            }
+        }.start()
     }
 
     companion object {

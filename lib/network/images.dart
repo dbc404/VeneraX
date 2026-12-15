@@ -2,24 +2,95 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/image_translation/rate_limiter.dart';
 import 'package:venera/foundation/js_engine.dart';
 import 'package:venera/foundation/consts.dart';
 import 'package:venera/utils/translations.dart';
+import 'package:venera/utils/file_type.dart';
 import 'package:venera/utils/image.dart';
+import 'package:venera/foundation/image_provider/avif_fallback.dart';
 
 import 'app_dio.dart';
 
 const _imageStreamIdleTimeout = Duration(seconds: 30);
 
+/// rhttp only bounds connection setup, so a server that accepts the connection
+/// but never answers would hang the request forever. Bound the header wait;
+/// the body is bounded separately by [_imageStreamIdleTimeout].
+const _imageResponseHeaderTimeout = Duration(seconds: 30);
+
+@visibleForTesting
+Future<Response<ResponseBody>> requestImageWithHeaderTimeout(
+  AppDio dio,
+  String url, {
+  Object? data,
+  Duration headerTimeout = _imageResponseHeaderTimeout,
+}) async {
+  final cancelToken = CancelToken();
+  var timedOut = false;
+  final timer = Timer(headerTimeout, () {
+    timedOut = true;
+    cancelToken.cancel();
+  });
+  try {
+    return await dio.request<ResponseBody>(
+      url,
+      data: data,
+      cancelToken: cancelToken,
+    );
+  } on DioException catch (e) {
+    if (timedOut && e.type == DioExceptionType.cancel) {
+      throw TimeoutException("No response from server", headerTimeout);
+    }
+    rethrow;
+  } finally {
+    timer.cancel();
+  }
+}
+
+/// Whether [data] can be stored as a downloaded page. A source may answer 200
+/// with an HTML error page or a truncated body.
+bool isValidDownloadedImage(Uint8List data) {
+  return data.length >= 100 && detectFileType(data).mime.startsWith('image/');
+}
+
+bool isValidThumbnail(Uint8List data) =>
+    data.isNotEmpty && detectFileType(data).mime.startsWith('image/');
+
 abstract class ImageDownloader {
+  static const thumbnailCacheDuration = Duration(days: 90);
+
+  /// Disk cache key for a thumbnail/cover. Callers that may need to evict a
+  /// corrupted entry must build the key through this, not by hand: a key that
+  /// differs from the one used to write makes eviction a no-op, and bad bytes
+  /// then survive forever because [loadThumbnail] serves the cache first.
+  static String thumbnailCacheKey(
+    String url,
+    String? sourceKey, [
+    String? cid,
+  ]) => "$url@$sourceKey${cid != null ? '@$cid' : ''}";
+
+  /// Disk cache key for a comic page. Same contract as [thumbnailCacheKey].
+  /// Deliberately excludes resize/translation state: those change the provider
+  /// identity, not the bytes stored on disk.
+  static String imageCacheKey(
+    String imageKey,
+    String? sourceKey,
+    String cid,
+    String eid,
+  ) => "$imageKey@$sourceKey@$cid@$eid";
+
   static Stream<ImageDownloadProgress> loadThumbnail(
     String url,
     String? sourceKey, [
     String? cid,
   ]) async* {
+    // Apply AVIF fallback if this URL previously failed to decode.
+    url = AvifFallbackRegistry.instance.applyFallback(url);
+
     // A locally stored cover (a collection's custom cover, or one borrowed from
     // a downloaded member) can't go through the HTTP client: it rejects the
     // file scheme, which failed the whole download task (#206).
@@ -29,6 +100,7 @@ abstract class ImageDownloader {
         throw "Cover file not found".tl;
       }
       var data = await file.readAsBytes();
+      if (!isValidThumbnail(data)) throw 'Invalid cover image'.tl;
       yield ImageDownloadProgress(
         currentBytes: data.length,
         totalBytes: data.length,
@@ -37,16 +109,23 @@ abstract class ImageDownloader {
       return;
     }
 
-    final cacheKey = "$url@$sourceKey${cid != null ? '@$cid' : ''}";
-    final cache = await CacheManager().findCache(cacheKey);
+    final cacheKey = thumbnailCacheKey(url, sourceKey, cid);
+    final cache = await CacheManager().findCache(
+      cacheKey,
+      thumbnailCacheDuration.inMilliseconds,
+    );
 
     if (cache != null) {
       var data = await cache.readAsBytes();
-      yield ImageDownloadProgress(
-        currentBytes: data.length,
-        totalBytes: data.length,
-        imageBytes: data,
-      );
+      if (isValidThumbnail(data)) {
+        yield ImageDownloadProgress(
+          currentBytes: data.length,
+          totalBytes: data.length,
+          imageBytes: data,
+        );
+        return;
+      }
+      await CacheManager().delete(cacheKey);
     }
 
     var configs = <String, dynamic>{};
@@ -83,7 +162,8 @@ abstract class ImageDownloader {
     if (requestUrl.startsWith('//')) {
       requestUrl = 'https:$requestUrl';
     }
-    var req = await dio.request<ResponseBody>(
+    var req = await requestImageWithHeaderTimeout(
+      dio,
       requestUrl,
       data: configs['data'],
     );
@@ -120,7 +200,14 @@ abstract class ImageDownloader {
       (configs['onResponse'] as JSInvokable).free();
     }
 
-    await CacheManager().writeCache(cacheKey, buffer);
+    if (!isValidThumbnail(Uint8List.fromList(buffer))) {
+      throw 'Invalid cover image'.tl;
+    }
+    await CacheManager().writeCache(
+      cacheKey,
+      buffer,
+      thumbnailCacheDuration.inMilliseconds,
+    );
     yield ImageDownloadProgress(
       currentBytes: buffer.length,
       totalBytes: buffer.length,
@@ -148,7 +235,7 @@ abstract class ImageDownloader {
     String eid, {
     void Function(Duration? retryAfter)? onRateLimited,
   }) {
-    final cacheKey = "$imageKey@$sourceKey@$cid@$eid";
+    final cacheKey = imageCacheKey(imageKey, sourceKey, cid, eid);
     if (_loadingImages.containsKey(cacheKey)) {
       return _loadingImages[cacheKey]!.stream;
     }
@@ -181,20 +268,29 @@ abstract class ImageDownloader {
     bool forDownload = false,
     void Function(Duration? retryAfter)? onRateLimited,
   ]) async* {
-    final cacheKey = "$imageKey@$sourceKey@$cid@$eid";
+    // Apply AVIF fallback if this URL previously failed to decode.
+    imageKey = AvifFallbackRegistry.instance.applyFallback(imageKey);
+
+    final cacheKey = imageCacheKey(imageKey, sourceKey, cid, eid);
     final cache = await CacheManager().findCache(cacheKey);
 
     if (cache != null) {
       var data = await cache.readAsBytes();
-      yield ImageDownloadProgress(
-        currentBytes: data.length,
-        totalBytes: data.length,
-        imageBytes: data,
-      );
-      // A download reuses an already-cached image instead of re-fetching it,
-      // and never re-caches (avoids double-writing the bytes to disk and
-      // evicting the reader's prefetch cache) — see #4 / #17.
-      if (forDownload) return;
+      if (forDownload && !isValidDownloadedImage(data)) {
+        // A poisoned entry (e.g. a cached HTML error page) would otherwise be
+        // served to every download retry. Drop it and fetch from the network.
+        await CacheManager().delete(cacheKey);
+      } else {
+        yield ImageDownloadProgress(
+          currentBytes: data.length,
+          totalBytes: data.length,
+          imageBytes: data,
+        );
+        // A download reuses an already-cached image instead of re-fetching it,
+        // and never re-caches (avoids double-writing the bytes to disk and
+        // evicting the reader's prefetch cache) — see #4 / #17.
+        if (forDownload) return;
+      }
     }
 
     Future<Map<String, dynamic>?> Function()? onLoadFailed;
@@ -235,7 +331,8 @@ abstract class ImageDownloader {
           ),
         );
 
-        var req = await dio.request<ResponseBody>(
+        var req = await requestImageWithHeaderTimeout(
+          dio,
           configs['url'] ?? imageKey,
           data: configs['data'],
         );

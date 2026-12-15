@@ -2,10 +2,13 @@ import 'dart:async' show Future;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:venera/foundation/comic_type.dart';
+import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/network/images.dart';
 import 'package:venera/utils/io.dart';
 import 'base_image_provider.dart';
+import 'avif_fallback.dart';
+import 'local_comic_image.dart';
 import 'cached_image.dart' as image_provider;
 
 class CachedImageProvider
@@ -13,7 +16,8 @@ class CachedImageProvider
   /// Image provider for normal image.
   ///
   /// [url] is the url of the image. Local file path is also supported.
-  const CachedImageProvider(this.url, {
+  const CachedImageProvider(
+    this.url, {
     this.headers,
     this.sourceKey,
     this.cid,
@@ -35,31 +39,75 @@ class CachedImageProvider
 
   static const _kMaxLoadingCount = 8;
 
+  /// Discards both stored bytes and the decoded image for an explicit refresh.
+  Future<void> refresh() async {
+    if (!url.startsWith('file://')) {
+      final effectiveUrl = AvifFallbackRegistry.instance.applyFallback(url);
+      await CacheManager().delete(
+        ImageDownloader.thumbnailCacheKey(effectiveUrl, sourceKey, cid),
+      );
+      if (effectiveUrl != url) await CacheManager().delete(diskCacheKey);
+    }
+    await evict();
+  }
+
   @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
-    while(loadingCount > _kMaxLoadingCount) {
+    checkStop();
+    while (loadingCount >= _kMaxLoadingCount) {
       await Future.delayed(const Duration(milliseconds: 100));
       checkStop();
     }
     loadingCount++;
     try {
-      if(url.startsWith("file://")) {
+      if (url.startsWith("file://")) {
         var file = File(url.substring(7));
-        return file.readAsBytes();
+        return await file.readAsBytes();
       }
-      await for (var progress in ImageDownloader.loadThumbnail(url, sourceKey, cid)) {
+      if (sourceKey != null &&
+          cid != null &&
+          LocalManager().isInitialized &&
+          isRelativeComicCover(url)) {
+        final localComic = LocalManager().find(
+          cid!,
+          ComicType.fromKey(sourceKey!),
+        );
+        if (localComic != null &&
+            (url == localComic.cover || isRepairedComicCover(url))) {
+          try {
+            return await LocalComicImageProvider(
+              localComic,
+            ).load(chunkEvents, checkStop);
+          } catch (_) {
+            checkStop();
+            // Keep the existing source refresh for an unavailable legacy cover.
+            if (!url.startsWith('cover.') ||
+                ComicType.fromKey(sourceKey!).comicSource?.loadComicInfo ==
+                    null) {
+              rethrow;
+            }
+          }
+        }
+      }
+      await for (var progress in ImageDownloader.loadThumbnail(
+        url,
+        sourceKey,
+        cid,
+      )) {
         checkStop();
-        chunkEvents.add(ImageChunkEvent(
-          cumulativeBytesLoaded: progress.currentBytes,
-          expectedTotalBytes: progress.totalBytes,
-        ));
-        if(progress.imageBytes != null) {
+        chunkEvents.add(
+          ImageChunkEvent(
+            cumulativeBytesLoaded: progress.currentBytes,
+            expectedTotalBytes: progress.totalBytes,
+          ),
+        );
+        if (progress.imageBytes != null) {
           return progress.imageBytes!;
         }
       }
       throw "Error: Empty response body.";
-    }
-    catch(e) {
+    } catch (e) {
+      checkStop();
       if (fallbackToLocalCover && sourceKey != null && cid != null) {
         final localComic = LocalManager().find(
           cid!,
@@ -75,9 +123,11 @@ class CachedImageProvider
           }
         }
       }
+      if (url.startsWith('file://') && e is FileSystemException) {
+        throw ImageLoadingPermanentException(e.toString());
+      }
       rethrow;
-    }
-    finally {
+    } finally {
       loadingCount--;
     }
   }
@@ -89,4 +139,11 @@ class CachedImageProvider
 
   @override
   String get key => url + (sourceKey ?? "") + (cid ?? "");
+
+  @override
+  String get diskCacheKey =>
+      ImageDownloader.thumbnailCacheKey(url, sourceKey, cid);
+
+  @override
+  String? get fallbackUrl => url;
 }

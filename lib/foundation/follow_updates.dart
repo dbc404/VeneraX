@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/scheduler.dart';
+import 'package:venera/foundation/app.dart';
+import 'package:venera/foundation/background_follow_queue.dart';
 import 'package:venera/foundation/comic_state_repository.dart';
 import 'package:venera/foundation/favorites.dart';
+import 'package:venera/foundation/follow_update_scope.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/utils/channel.dart';
 
@@ -30,12 +33,17 @@ class _FollowUpdateDbGate {
   Future<void> _yieldToUi() async {
     try {
       final scheduler = SchedulerBinding.instance;
-      if (scheduler.hasScheduledFrame ||
-          scheduler.schedulerPhase != SchedulerPhase.idle) {
+      if (!App.isBackgroundTask &&
+          scheduler.framesEnabled &&
+          (scheduler.hasScheduledFrame ||
+              scheduler.schedulerPhase != SchedulerPhase.idle)) {
         // A frame is being produced (the user is interacting); land the write
         // right after it completes so it gets the largest possible slice of
         // the inter-frame budget instead of competing with build/paint.
-        await scheduler.endOfFrame;
+        await scheduler.endOfFrame.timeout(
+          const Duration(milliseconds: 100),
+          onTimeout: () {},
+        );
         return;
       }
     } catch (_) {
@@ -54,11 +62,28 @@ class ComicUpdateResult {
   ComicUpdateResult(this.updated, this.errorMessage);
 }
 
+/// Checks one comic and writes the result back to every [folders] entry that
+/// holds it. A comic favorited in several followed folders is fetched once, but
+/// each folder row keeps its own baseline: `has_new_update` is decided per row
+/// against that row's `last_update_time`, so removing one folder from the scope
+/// later doesn't take the mark with it.
 Future<ComicUpdateResult> updateComic(
   FavoriteItemWithUpdateInfo c,
-  String folder, {
+  List<String> folders, {
   bool Function()? shouldCancel,
+  Duration? requestTimeout,
 }) async {
+  Future<ComicUpdateResult> sourceFailure(String message) async {
+    var cancelled = false;
+    await _dbWriteGate.run(() {
+      cancelled = shouldCancel?.call() ?? false;
+      if (!cancelled) {
+        LocalFavoritesManager().recordFailedCheck(folders, c.id, c.type);
+      }
+    });
+    return ComicUpdateResult(false, cancelled ? null : message);
+  }
+
   int retries = 3;
   while (true) {
     // Bail before the (slow) network call so a cancel that arrives mid-queue
@@ -66,12 +91,19 @@ Future<ComicUpdateResult> updateComic(
     if (shouldCancel?.call() ?? false) {
       return ComicUpdateResult(false, null);
     }
+    var fetchingDetails = true;
     try {
       var comicSource = c.type.comicSource;
       if (comicSource == null) {
-        return ComicUpdateResult(false, "Comic source not found");
+        return sourceFailure("Comic source not found");
       }
-      var newInfo = (await comicSource.loadComicInfo!(c.id)).data;
+      final request = comicSource.loadComicInfo!(c.id);
+      // Automatic checks cannot hold an OS job indefinitely on a stalled source.
+      var newInfo =
+          (await (requestTimeout == null
+                  ? request
+                  : request.timeout(requestTimeout)))
+              .data;
       // The fetch may have taken seconds; if the user cancelled meanwhile, drop
       // the result without touching the DB.
       if (shouldCancel?.call() ?? false) {
@@ -108,25 +140,40 @@ Future<ComicUpdateResult> updateComic(
       );
 
       var updateTime = newInfo.findUpdateTime();
-      var updated = updateTime != null && updateTime != c.updateTime;
+      var updated = false;
+      String? errorMessage;
 
+      var committed = false;
+      fetchingDetails = false;
       await _dbWriteGate.run(() {
-        const ComicStateRepository().mirrorComicDetails(newInfo);
-        // mirrorComicDetails above already mirrored strictly more data than
-        // updateInfo's own mirror pass would; skip the duplicate.
-        LocalFavoritesManager().updateInfo(folder, item, false, false);
-        if (updated) {
-          LocalFavoritesManager().updateUpdateTime(
-            folder,
-            c.id,
-            c.type,
-            updateTime,
-          );
-        } else {
-          LocalFavoritesManager().updateCheckTime(folder, c.id, c.type);
+        if (shouldCancel?.call() ?? false) return;
+        // Read the user's current choice after both network and queue waits.
+        final mode = comicSource.followUpdatesMode;
+        Set<String>? chapterIds;
+        if (mode == 'chapter') {
+          try {
+            chapterIds = newInfo.chapterIdsForUpdates();
+          } on FormatException catch (error) {
+            errorMessage = error.toString();
+            LocalFavoritesManager().recordFailedCheck(folders, c.id, c.type);
+            return;
+          }
         }
+        const ComicStateRepository().mirrorComicDetails(newInfo);
+        updated = LocalFavoritesManager().applyFollowChecks(
+          folders,
+          item,
+          mode: mode,
+          updateTime: updateTime,
+          chapters: chapterIds,
+        );
+        committed = true;
       });
-      return ComicUpdateResult(updated, null);
+      return ComicUpdateResult(committed && updated, errorMessage);
+    } on TimeoutException catch (error) {
+      // The source may still be finishing; do not overlap it with a retry.
+      if (fetchingDetails) return sourceFailure(error.toString());
+      return ComicUpdateResult(false, error.toString());
     } catch (e, s) {
       retries--;
       if (retries == 0) {
@@ -135,6 +182,7 @@ Future<ComicUpdateResult> updateComic(
         // errors, rate limiting, non-JSON responses) are expected during bulk
         // update checks and shouldn't flood the error log on every retry.
         Log.error("Check Updates", e, s);
+        if (fetchingDetails) return sourceFailure(e.toString());
         return ComicUpdateResult(false, e.toString());
       }
       Log.warning("Check Updates", "Failed to update ${c.id}, retrying: $e");
@@ -173,75 +221,160 @@ class UpdateProgress {
   ]);
 }
 
-void updateFolderBase(
-  String folder,
+/// One comic to check, with every followed folder its result is written to.
+typedef FollowUpdateEntry = ({
+  FavoriteItemWithUpdateInfo comic,
+  List<String> folders,
+});
+
+/// Collects the comics of [folders] into one entry per comic, even when it is
+/// favorited in several of them (#263). The check then fetches each comic once
+/// and writes the result to all of its folders. The row carried along is the
+/// first one seen, so the due/skip decision reads one folder's bookkeeping;
+/// folder order is the store's, which keeps that stable across runs.
+List<FollowUpdateEntry> dedupeFollowUpdateEntries(
+  Map<String, List<FavoriteItemWithUpdateInfo>> folders,
+) {
+  // The favorites store keys rows by (id, type), so that pair is the comic's
+  // identity across folders.
+  var byIdentity = <String, int>{};
+  var comics = <FavoriteItemWithUpdateInfo>[];
+  var owners = <List<String>>[];
+  for (var entry in folders.entries) {
+    for (var comic in entry.value) {
+      var index = byIdentity[comic.identityKey];
+      if (index == null) {
+        byIdentity[comic.identityKey] = comics.length;
+        comics.add(comic);
+        owners.add([entry.key]);
+      } else {
+        owners[index].add(entry.key);
+        if ((comic.lastUpdateEvent ?? 0) > (comics[index].lastUpdateEvent ?? 0)) {
+          comics[index].lastUpdateEvent = comic.lastUpdateEvent;
+        }
+      }
+    }
+  }
+  return [
+    for (var i = 0; i < comics.length; i++)
+      (comic: comics[i], folders: owners[i]),
+  ];
+}
+
+void updateFoldersBase(
+  List<String> folders,
   StreamController<UpdateProgress> stream,
   bool ignoreCheckTime,
   bool Function()? shouldCancel, {
   DateTime? checkedSince,
+  BackgroundFollowQueue? backgroundQueue,
 }) async {
   // This runs unawaited; a throw here (folder deleted mid-flight, database
   // being swapped by a sync import) used to be an unhandled zone error that
   // left the stream open forever — the consuming task then stayed "running"
   // permanently and blocked every later check for the folder. Surface it
   // through the stream instead so the task finalizes as failed.
-  List<FavoriteItemWithUpdateInfo> comics;
+  List<FollowUpdateEntry> entries;
   try {
-    comics = LocalFavoritesManager().getComicsWithUpdatesInfo(folder);
+    var perFolder = <String, List<FavoriteItemWithUpdateInfo>>{};
+    for (var folder in folders) {
+      perFolder[folder] = LocalFavoritesManager().getComicsWithUpdatesInfo(
+        folder,
+      );
+    }
+    entries = dedupeFollowUpdateEntries(perFolder);
   } catch (e, s) {
     Log.error("Check Updates", e, s);
     stream.addError(e);
     stream.close();
     return;
   }
-  int total = comics.length;
+  int total = entries.length;
   int current = 0;
   int errors = 0;
   int updated = 0;
 
   stream.add(UpdateProgress(total, current, errors, updated));
 
-  var comicsToUpdate = <FavoriteItemWithUpdateInfo>[];
+  var comicsToUpdate = <FollowUpdateEntry>[];
 
-  for (var comic in comics) {
+  for (var entry in entries) {
+    var comic = entry.comic;
     // Resume support: skip comics already checked during this task's lifetime.
     // `checkedSince` is the task's creation time; a comic whose last check is
     // at or after it was handled before the app was killed, so resuming the
     // task continues from the breakpoint instead of re-checking everything.
     if (checkedSince != null) {
-      var lastCheckTime = comic.lastCheckDateTime;
+      var lastCheckTime = comic.lastAttemptDateTime;
       if (lastCheckTime != null && !lastCheckTime.isBefore(checkedSince)) {
         current++;
         stream.add(UpdateProgress(total, current, errors, updated));
         continue;
       }
     }
-    if (!ignoreCheckTime) {
-      var lastCheckTime = comic.lastCheckDateTime;
-      if (lastCheckTime != null &&
-          DateTime.now().difference(lastCheckTime).inDays < 1) {
-        current++;
-        stream.add(UpdateProgress(total, current, errors, updated));
-        continue;
-      }
+    if (!ignoreCheckTime &&
+        !FollowUpdateScope.isDue(comic.lastAttemptDateTime)) {
+      current++;
+      stream.add(UpdateProgress(total, current, errors, updated));
+      continue;
     }
-    comicsToUpdate.add(comic);
+    comicsToUpdate.add(entry);
   }
 
   total = comicsToUpdate.length;
   current = 0;
   stream.add(UpdateProgress(total, current, errors, updated));
 
-  var channel = Channel<FavoriteItemWithUpdateInfo>(10);
+  var channel = Channel<FollowUpdateEntry>(10);
+  Object? failure;
+  StackTrace? failureStack;
+  bool cancelled() => failure != null || (shouldCancel?.call() ?? false);
+  void closeChannel() {
+    if (!channel.isClosed) channel.close();
+  }
+
+  Future<void> guarded(Future<void> Function() work) async {
+    try {
+      await work();
+    } catch (error, stack) {
+      failure ??= error;
+      failureStack ??= stack;
+      closeChannel();
+    }
+  }
+
+  Iterable<FollowUpdateEntry> pendingEntries() sync* {
+    if (backgroundQueue == null) {
+      yield* comicsToUpdate;
+      return;
+    }
+    final remaining = {
+      for (final entry in comicsToUpdate) entry.comic.identityKey: entry,
+    };
+    final updateTimes = {
+      for (final entry in comicsToUpdate)
+        entry.comic.identityKey: entry.comic.updateMarker,
+    };
+    while (remaining.isNotEmpty && !cancelled()) {
+      final batch = backgroundQueue.takeBatch(
+        remaining.keys.toSet(),
+        updateTimes,
+      );
+      if (batch.isEmpty) break;
+      for (final key in batch) {
+        yield remaining.remove(key)!;
+      }
+    }
+  }
 
   // Producer
-  () async {
+  final producer = guarded(() async {
     var c = 0;
-    for (var comic in comicsToUpdate) {
-      if (shouldCancel?.call() ?? false) {
+    for (var entry in pendingEntries()) {
+      if (cancelled()) {
         break;
       }
-      await channel.push(comic);
+      await channel.push(entry);
       c++;
       // Throttle, but in short slices so a cancel during the backoff closes the
       // channel within ~0.5s instead of blocking for the full delay (#3).
@@ -251,29 +384,39 @@ void updateFolderBase(
           delay = 10;
         }
         for (var i = 0; i < delay * 2; i++) {
-          if (shouldCancel?.call() ?? false) {
+          if (cancelled()) {
             break;
           }
           await Future.delayed(const Duration(milliseconds: 500));
         }
       }
     }
-    channel.close();
-  }();
+    closeChannel();
+  });
 
   // Consumers
-  var updateFutures = <Future>[];
+  var updateFutures = <Future<void>>[producer];
   for (var i = 0; i < 5; i++) {
-    var f = () async {
+    var f = guarded(() async {
       while (true) {
-        var comic = await channel.pop();
-        if (comic == null) {
+        var entry = await channel.pop();
+        if (entry == null) {
           break;
         }
-        if (shouldCancel?.call() ?? false) {
+        if (cancelled()) {
+          closeChannel();
           break;
         }
-        var result = await updateComic(comic, folder, shouldCancel: shouldCancel);
+        var result = await updateComic(
+          entry.comic,
+          entry.folders,
+          shouldCancel: cancelled,
+          requestTimeout: ignoreCheckTime ? null : const Duration(seconds: 20),
+        );
+        backgroundQueue?.complete(
+          entry.comic.identityKey,
+          updated: result.updated,
+        );
         current++;
         if (result.updated) {
           updated++;
@@ -287,45 +430,52 @@ void updateFolderBase(
             current,
             errors,
             updated,
-            comic,
+            entry.comic,
             result.errorMessage,
             result.updated,
           ),
         );
       }
-    }();
+    });
     updateFutures.add(f);
   }
 
   await Future.wait(updateFutures);
 
-  if (updated > 0) {
-    LocalFavoritesManager().notifyChanges();
+  try {
+    if (failure != null) stream.addError(failure!, failureStack);
+    if (updated > 0) {
+      LocalFavoritesManager().notifyChanges();
+    }
+  } finally {
+    await stream.close();
   }
-
-  stream.close();
 }
 
-Stream<UpdateProgress> updateFolder(
-  String folder,
+Stream<UpdateProgress> updateFolders(
+  List<String> folders,
   bool ignoreCheckTime, {
   bool Function()? shouldCancel,
   DateTime? checkedSince,
+  BackgroundFollowQueue? backgroundQueue,
 }) {
   var stream = StreamController<UpdateProgress>();
-  updateFolderBase(
-    folder,
+  updateFoldersBase(
+    folders,
     stream,
     ignoreCheckTime,
     shouldCancel,
     checkedSince: checkedSince,
+    backgroundQueue: backgroundQueue,
   );
   return stream.stream;
 }
 
-Future<String> getUpdatedComicsAsJson(String folder) async {
-  var comics = LocalFavoritesManager().getComicsWithUpdatesInfo(folder);
-  var updatedComics = comics.where((c) => c.hasNewUpdate == true).toList();
+Future<String> getUpdatedComicsAsJson(List<String> folders) async {
+  var updatedComics = LocalFavoritesManager()
+      .getComicsWithUpdatesInfoIn(folders)
+      .where((c) => c.hasNewUpdate == true)
+      .toList();
   var jsonList = updatedComics
       .map(
         (c) => {

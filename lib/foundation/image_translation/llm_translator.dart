@@ -1,11 +1,15 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:uuid/uuid.dart';
 import 'package:venera/foundation/appdata.dart';
+import 'package:venera/foundation/image_translation/glossary_selection.dart';
 import 'package:venera/foundation/image_translation/public_translator.dart';
+import 'package:venera/foundation/image_translation/script_translator.dart';
 import 'package:venera/foundation/image_translation/rate_limiter.dart';
 import 'package:venera/foundation/image_translation/translation_performance_config.dart';
+import 'package:venera/foundation/image_translation/translation_targets.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/network/app_dio.dart';
 
@@ -27,9 +31,10 @@ enum LlmProviderKind {
   /// A user-supplied OpenAI-compatible chat endpoint. Needs URL + model.
   openai('openai'),
 
-  /// Google Translate's free endpoint. Needs no configuration at all, so its
-  /// URL/key/model stay empty.
-  publicFree('public');
+  /// The built-in Google Translate endpoint.
+  publicFree('public'),
+
+  customScript('script');
 
   const LlmProviderKind(this.token);
 
@@ -50,8 +55,7 @@ enum LlmProviderKind {
 /// pick which one is active, so they can switch between vendors (or a paid
 /// account and a LAN gateway) without re-typing settings each time.
 ///
-/// A [LlmProviderKind.publicFree] entry is the exception: it carries no
-/// endpoint, key or model, because that service needs none.
+/// A [LlmProviderKind.publicFree] entry uses the built-in endpoint.
 class LlmProvider {
   LlmProvider({
     required this.id,
@@ -60,6 +64,7 @@ class LlmProvider {
     required this.key,
     required this.model,
     this.kind = LlmProviderKind.openai,
+    this.script = '',
   });
 
   final String id;
@@ -68,8 +73,11 @@ class LlmProvider {
   final String key;
   final String model;
   final LlmProviderKind kind;
+  // Stored separately by LlmProviderStore; never included in synced metadata.
+  final String script;
 
   bool get isPublicFree => kind == LlmProviderKind.publicFree;
+  bool get isCustomScript => kind == LlmProviderKind.customScript;
 
   LlmProvider copyWith({
     String? name,
@@ -77,6 +85,7 @@ class LlmProvider {
     String? key,
     String? model,
     LlmProviderKind? kind,
+    String? script,
   }) {
     return LlmProvider(
       id: id,
@@ -85,6 +94,7 @@ class LlmProvider {
       key: key ?? this.key,
       model: model ?? this.model,
       kind: kind ?? this.kind,
+      script: script ?? this.script,
     );
   }
 
@@ -101,13 +111,24 @@ class LlmProvider {
     if (json is! Map) return null;
     var id = json['id'];
     if (id is! String || id.isEmpty) return null;
+    final kind = LlmProviderKind.fromToken(json['kind']);
+    var name = (json['name'] as String?)?.trim() ?? '';
+    if (kind == LlmProviderKind.publicFree) {
+      // Older versions saved the localized label when the name was left blank.
+      name = switch (name) {
+        'Google Translate (no key)' => 'Google Translate',
+        '谷歌翻译（免 Key）' => '谷歌翻译',
+        '谷歌翻譯（免 Key）' => '谷歌翻譯',
+        _ => name,
+      };
+    }
     return LlmProvider(
       id: id,
-      name: (json['name'] as String?)?.trim() ?? '',
+      name: name,
       url: (json['url'] as String?)?.trim() ?? '',
       key: (json['key'] as String?)?.trim() ?? '',
       model: (json['model'] as String?)?.trim() ?? '',
-      kind: LlmProviderKind.fromToken(json['kind']),
+      kind: kind,
     );
   }
 }
@@ -121,6 +142,8 @@ class LlmProvider {
 abstract class LlmProviderStore {
   static const _listKey = 'imageTranslationProviders';
   static const _activeKey = 'imageTranslationActiveProviderId';
+  // Executable scripts stay on the device, like custom image processing.
+  static const scriptsKey = 'imageTranslationScripts';
 
   static List<LlmProvider> get providers {
     var raw = appdata.settings[_listKey];
@@ -128,7 +151,11 @@ abstract class LlmProviderStore {
     var result = <LlmProvider>[];
     for (var item in raw) {
       var provider = LlmProvider.fromJson(item);
-      if (provider != null) result.add(provider);
+      if (provider != null) {
+        final scripts = appdata.settings[scriptsKey];
+        final script = scripts is Map ? scripts[provider.id] : null;
+        result.add(provider.copyWith(script: script is String ? script : ''));
+      }
     }
     return result;
   }
@@ -150,6 +177,10 @@ abstract class LlmProviderStore {
 
   static void _persist(List<LlmProvider> list) {
     appdata.settings[_listKey] = [for (var p in list) p.toJson()];
+    appdata.settings[scriptsKey] = {
+      for (var p in list)
+        if (p.script.isNotEmpty) p.id: p.script,
+    };
   }
 
   /// Adds [provider] and returns it. Becomes active if none was set.
@@ -211,6 +242,68 @@ abstract class LlmProviderStore {
   }
 }
 
+/// The system message sent with every translation request.
+///
+/// The built-in text asks for natural dialogue, glossary reuse and a report of
+/// new proper nouns — input tokens a small self-hosted model may not afford, so
+/// users can substitute a shorter one and accept the weaker result.
+///
+/// Only the user's own text is stored; empty means "use [builtIn]", so later
+/// edits to the built-in text still reach everyone who never customized theirs.
+abstract class LlmPromptStore {
+  static const settingKey = 'imageTranslationPrompt';
+
+  /// `$target` is substituted with the target language's own name.
+  static const builtIn =
+      '你是资深的二次元漫画本地化译者，热爱 ACGN 文化。将用户提供的 JSON 对象中 lines '
+      '数组里每个元素的 text 字段翻译成\$target。要求：像真人说话一样自然口语化，'
+      '贴合二次元漫画的语气和氛围，避免生硬的机翻腔；'
+      '在符合角色人设和场景的前提下，可以适度使用当下流行的二次元/网络用语，'
+      '但不要硬凑或滥用，宁可平实也不要出戏；'
+      '语气词、拟声词按含义和情绪意译；OCR 造成的少量错字请按上下文推断原意。\n'
+      '同一部漫画跨页阅读，人名、地名、招式名等专有名词的译法必须前后一致：'
+      'glossary 字段给出的是已确定的译法（键为原文，值为译文），出现时必须沿用。\n'
+      '同时，请把本次新出现（glossary 中没有）的人名、地名、招式/组织名等专有名词，'
+      '连同你采用的译法，收集到 names 字段返回，供后续页面保持一致。'
+      'names 只收录简短的专有名词（通常不超过 8 个字），'
+      '不要收录整句对白、拟声词、普通词组、数字或网址。\n'
+      '只输出一个 JSON 对象，格式为 '
+      '{"lines":[{"id":0,"text":"译文"}],"names":{"原文":"译文"}}，'
+      'lines 中每个 id 恰好出现一次，不要输出任何其他内容。';
+
+  /// The user's text, or '' when the built-in one is in use.
+  static String get custom =>
+      (appdata.settings[settingKey] as String? ?? '').trim();
+
+  static bool get isCustom => custom.isNotEmpty;
+
+  /// The template actually sent, with `$target` still unsubstituted.
+  static String get template => isCustom ? custom : builtIn;
+
+  /// The system message for [targetName], with `$target` substituted.
+  static String resolve(String targetName) =>
+      template.replaceAll(r'$target', targetName);
+
+  /// What [save] would store for [value]: '' when it is blank or identical to
+  /// the built-in text, so neither case pins the device to this release's
+  /// wording. Split out from [save] to keep the decision free of file IO.
+  static String normalize(String value) {
+    var text = value.trim();
+    return text == builtIn.trim() ? '' : text;
+  }
+
+  /// Stores [value], or clears back to the built-in text when it is blank.
+  static void save(String value) {
+    appdata.settings[settingKey] = normalize(value);
+    appdata.saveData();
+  }
+
+  /// Whether [value] still tells the model which language to translate into.
+  /// Without the placeholder the request carries no target at all, so the model
+  /// guesses — worth warning about, but the user's text is still honored.
+  static bool hasTargetPlaceholder(String value) => value.contains(r'$target');
+}
+
 /// Translates recognized bubble texts through a user-configured
 /// OpenAI-compatible chat endpoint.
 ///
@@ -247,6 +340,13 @@ abstract class LlmTranslator {
   /// Bounds the total time a single call can occupy a concurrency slot.
   static const totalRetryBudget = Duration(minutes: 6);
 
+  /// Attempts allowed when the endpoint answered but its reply could not be
+  /// used (no JSON of the requested shape, or an empty message). Much smaller
+  /// than the transport retry count on purpose: every retry re-sends the whole
+  /// prompt and the page's lines at full token cost, and a model that ignored
+  /// the output format once rarely honors it on the next try.
+  static const maxContentAttempts = 2;
+
   /// How long a caller may wait for a free concurrency slot before giving up.
   /// Deliberately much larger than [totalRetryBudget] so a normal queue never
   /// trips it; it exists purely to break a slot that was never released.
@@ -258,14 +358,15 @@ abstract class LlmTranslator {
 
   static String get _model => (LlmProviderStore.active?.model ?? '').trim();
 
-  /// Whether the active provider can translate right now. The keyless service
-  /// needs nothing configured; an OpenAI-compatible one needs a URL and model.
+  /// Whether the active provider can translate right now. An OpenAI-compatible
+  /// provider needs a URL and model.
   /// A key is optional on purpose: local gateways (ollama, lm-studio, one-api
   /// instances on LAN) often run without authentication.
   static bool get isConfigured {
     var active = LlmProviderStore.active;
     if (active == null) return false;
     if (active.isPublicFree) return true;
+    if (active.isCustomScript) return active.script.trim().isNotEmpty;
     return _rawUrl.isNotEmpty && _model.isNotEmpty;
   }
 
@@ -376,21 +477,6 @@ abstract class LlmTranslator {
     }
   }
 
-  static String _targetName(String targetLang) {
-    return switch (targetLang) {
-      'zh' => '简体中文',
-      'zh-TW' => '繁体中文（台湾用语习惯）',
-      'en' => 'English',
-      'ja' => '日本語',
-      'ko' => '한국어',
-      'fr' => 'Français',
-      'de' => 'Deutsch',
-      'es' => 'Español',
-      'ru' => 'Русский',
-      _ => targetLang,
-    };
-  }
-
   /// Translates [texts] into [targetLang]. [glossary] carries agreed
   /// translations of names/proper nouns established on earlier pages of the
   /// same comic; it is sent to the model as a must-follow reference so a
@@ -403,30 +489,34 @@ abstract class LlmTranslator {
     List<String> texts,
     String targetLang, {
     Map<String, String> glossary = const {},
+    String sourceLang = 'auto',
+    Dio? client,
   }) async {
     if (texts.isEmpty) {
       return const LlmTranslationResult([], {});
     }
+    glossary = GlossarySelection.select(glossary, texts);
+    final provider = LlmProviderStore.active;
+    if (provider?.isCustomScript ?? false) {
+      await _gate.acquire(provider!.id, maxWait: _slotWaitBackstop);
+      try {
+        return await ScriptTranslator.translate(
+          provider,
+          texts,
+          sourceLang,
+          targetLang,
+          glossary: glossary,
+          client: client,
+        );
+      } finally {
+        _gate.release(provider.id);
+      }
+    }
     if (activeIsPublicFree) {
       return _translateBatchPublic(texts, targetLang);
     }
-    var target = _targetName(targetLang);
-    var systemPrompt =
-        '你是资深的二次元漫画本地化译者，热爱 ACGN 文化。将用户提供的 JSON 对象中 lines '
-        '数组里每个元素的 text 字段翻译成$target。要求：像真人说话一样自然口语化，'
-        '贴合二次元漫画的语气和氛围，避免生硬的机翻腔；'
-        '在符合角色人设和场景的前提下，可以适度使用当下流行的二次元/网络用语，'
-        '但不要硬凑或滥用，宁可平实也不要出戏；'
-        '语气词、拟声词按含义和情绪意译；OCR 造成的少量错字请按上下文推断原意。\n'
-        '同一部漫画跨页阅读，人名、地名、招式名等专有名词的译法必须前后一致：'
-        'glossary 字段给出的是已确定的译法（键为原文，值为译文），出现时必须沿用。\n'
-        '同时，请把本次新出现（glossary 中没有）的人名、地名、招式/组织名等专有名词，'
-        '连同你采用的译法，收集到 names 字段返回，供后续页面保持一致。'
-        'names 只收录简短的专有名词（通常不超过 8 个字），'
-        '不要收录整句对白、拟声词、普通词组、数字或网址。\n'
-        '只输出一个 JSON 对象，格式为 '
-        '{"lines":[{"id":0,"text":"译文"}],"names":{"原文":"译文"}}，'
-        'lines 中每个 id 恰好出现一次，不要输出任何其他内容。';
+    var target = TranslationTargets.promptName(targetLang);
+    var systemPrompt = LlmPromptStore.resolve(target);
     var payload = jsonEncode({
       if (glossary.isNotEmpty) 'glossary': glossary,
       'lines': [
@@ -434,22 +524,24 @@ abstract class LlmTranslator {
       ],
     });
 
-    var dio = AppDio(
-      BaseOptions(
-        connectTimeout: const Duration(seconds: 20),
-        receiveTimeout: requestTimeout,
-        headers: {
-          'Content-Type': 'application/json',
-          if (_apiKey.isNotEmpty) 'Authorization': 'Bearer $_apiKey',
-        },
-        validateStatus: (status) => status != null && status < 500,
-      ),
-      // Hard transport-level bound. Without it a stalled endpoint holds the
-      // request open forever; because the request is made while holding a slot
-      // of [_gate], two such requests starve every later page and background
-      // pre-translation stops reporting progress entirely (#176).
-      requestTimeout,
-    );
+    var dio =
+        client ??
+        AppDio(
+          BaseOptions(
+            connectTimeout: const Duration(seconds: 20),
+            receiveTimeout: requestTimeout,
+            headers: {
+              'Content-Type': 'application/json',
+              if (_apiKey.isNotEmpty) 'Authorization': 'Bearer $_apiKey',
+            },
+            validateStatus: (status) => status != null && status < 500,
+          ),
+          // Hard transport-level bound. Without it a stalled endpoint holds the
+          // request open forever; because the request is made while holding a slot
+          // of [_gate], two such requests starve every later page and background
+          // pre-translation stops reporting progress entirely (#176).
+          requestTimeout,
+        );
     var bucket = LlmProviderStore.active?.id ?? 'default';
     // Backstop for a leaked slot, NOT a congestion limit. Queueing behind other
     // pages is normal and must be allowed to wait: with the limit backed off to
@@ -467,17 +559,24 @@ abstract class LlmTranslator {
       // wins, and the page is reported failed so a later retry pass can redo it.
       var giveUpAt = DateTime.now().add(totalRetryBudget);
       Object? lastError;
+      // Counted separately from [attempt]: a 200 whose body is unusable is
+      // charged for at full token price, so it gets [maxContentAttempts], not
+      // the transport allowance.
+      var contentAttempts = 0;
       for (var attempt = 0; attempt < maxAttempts; attempt++) {
         HttpErrorClass? cls;
         Duration? retryAfter;
+        var contentFailure = false;
         try {
-          var response = await dio.post(
+          var response = await dio.post<ResponseBody>(
             _endpoint,
+            options: Options(responseType: ResponseType.stream),
             data: {
               'model': _model,
               // No sampling params: some endpoints only accept their model's
               // fixed values (e.g. "only 1 is allowed") and reject the request
               // outright; the server-side default works everywhere.
+              'stream': true,
               'messages': [
                 {'role': 'system', 'content': systemPrompt},
                 {'role': 'user', 'content': payload},
@@ -485,17 +584,27 @@ abstract class LlmTranslator {
             },
           );
           var status = response.statusCode ?? 0;
+          var body = response.data!;
           if (status == 200) {
-            var content =
-                response.data['choices']?[0]?['message']?['content'] as String?;
-            if (content == null || content.isEmpty) {
+            // The endpoint answered and is billing; anything wrong from here on
+            // (including a cut-off body) costs tokens, so it is a content
+            // failure, not a free transport retry.
+            contentFailure = true;
+            var content = await readCompletion(
+              body.stream,
+              isEventStream: (response.headers.value('content-type') ?? '')
+                  .contains('event-stream'),
+              maxContentChars: maxReplyChars(payload.length),
+            );
+            if (content.isEmpty) {
               throw Exception('LLM response has no content');
             }
             _aimd.onSuccess(bucket);
             return _parse(content, texts.length);
           }
+          var errorBody = await _readSmallBody(body.stream);
           lastError = Exception(
-            'LLM endpoint returned $status: ${_briefBody(response.data)}',
+            'LLM endpoint returned $status: ${_briefBody(errorBody)}',
           );
           cls = classifyStatus(status);
           retryAfter = parseRetryAfter(response.headers.value('retry-after'));
@@ -519,6 +628,11 @@ abstract class LlmTranslator {
         // swallowed by the catch above.
         if (cls == HttpErrorClass.clientError || cls == HttpErrorClass.fatal) {
           break; // bad model/auth: retrying won't help
+        }
+        if (contentFailure && ++contentAttempts >= maxContentAttempts) {
+          // The model keeps replying with something unusable. Further tries
+          // would re-send the whole prompt for the same outcome.
+          break;
         }
         if (cls == HttpErrorClass.rateLimited) {
           _aimd.onRateLimited(bucket);
@@ -569,6 +683,106 @@ abstract class LlmTranslator {
   /// bare `[{"id","text"}]` array (ignoring the wrapper). Both shapes are
   /// accepted so a slightly non-compliant model still works; a bare array
   /// simply yields no new glossary entries.
+  /// No bytes for this long while streaming means the endpoint stalled.
+  static const streamIdleTimeout = Duration(seconds: 90);
+
+  /// Upper bound on reply text for a payload of [payloadChars]. A reply is
+  /// roughly the size of its input; one far beyond that is the model looping,
+  /// and letting it run only burns tokens until the request times out.
+  static int maxReplyChars(int payloadChars) => payloadChars * 4 + 4000;
+
+  /// Collects the reply text from a chat-completions body. Handles both an
+  /// SSE stream (`stream: true` honored) and a plain JSON body (ignored).
+  /// Reasoning deltas keep the stream alive but are not part of the reply.
+  @visibleForTesting
+  static Future<String> readCompletion(
+    Stream<List<int>> bytes, {
+    required bool isEventStream,
+    required int maxContentChars,
+    Duration idleTimeout = streamIdleTimeout,
+  }) async {
+    var lines = bytes
+        .timeout(idleTimeout, onTimeout: (sink) {
+          sink.addError(Exception('LLM stream stalled for $idleTimeout'));
+          sink.close();
+        })
+        .cast<List<int>>()
+        .transform(utf8.decoder);
+    if (!isEventStream) {
+      var raw = StringBuffer();
+      await for (var chunk in lines) {
+        raw.write(chunk);
+        if (raw.length > maxContentChars * 2 + 65536) {
+          throw Exception('LLM response too long');
+        }
+      }
+      var text = raw.toString();
+      // Some endpoints stream SSE without the matching content type.
+      if (text.trimLeft().startsWith('data:')) {
+        return _collectSse(LineSplitter.split(text), maxContentChars);
+      }
+      var data = jsonDecode(text);
+      if (data is! Map) return '';
+      var content = data['choices']?[0]?['message']?['content'];
+      return content is String ? content : '';
+    }
+    var out = StringBuffer();
+    await for (var line in lines.transform(const LineSplitter())) {
+      if (_appendSseLine(line, out, maxContentChars)) break;
+    }
+    return out.toString();
+  }
+
+  static String _collectSse(Iterable<String> lines, int maxContentChars) {
+    var out = StringBuffer();
+    for (var line in lines) {
+      if (_appendSseLine(line, out, maxContentChars)) break;
+    }
+    return out.toString();
+  }
+
+  /// Returns true at the end-of-stream marker.
+  static bool _appendSseLine(String line, StringBuffer out, int maxChars) {
+    line = line.trim();
+    if (!line.startsWith('data:')) return false;
+    var data = line.substring(5).trim();
+    if (data == '[DONE]') return true;
+    Object? json;
+    try {
+      json = jsonDecode(data);
+    } catch (_) {
+      return false;
+    }
+    if (json is! Map) return false;
+    if (json['error'] != null) {
+      throw Exception('LLM stream error: ${_briefBody(json)}');
+    }
+    var delta = json['choices']?[0]?['delta']?['content'];
+    if (delta is String) {
+      out.write(delta);
+      if (out.length > maxChars) {
+        throw Exception('LLM reply exceeded $maxChars characters');
+      }
+    }
+    return false;
+  }
+
+  static Future<Object?> _readSmallBody(Stream<List<int>> bytes) async {
+    var buf = <int>[];
+    try {
+      await for (var chunk in bytes.timeout(const Duration(seconds: 15))) {
+        buf.addAll(chunk);
+        if (buf.length > 16384) break;
+      }
+    } catch (_) {}
+    var text = utf8.decode(buf, allowMalformed: true);
+    try {
+      return jsonDecode(text);
+    } catch (_) {
+      return text;
+    }
+  }
+
   static LlmTranslationResult _parse(String content, int count) {
     var object = _extractJsonObject(content);
     List<dynamic>? lines;

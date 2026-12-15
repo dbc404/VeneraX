@@ -26,6 +26,7 @@ import 'package:venera/components/js_ui.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/js_pool.dart';
 import 'package:venera/network/app_dio.dart';
+import 'package:venera/network/app_dio_io.dart';
 import 'package:venera/network/cookie_jar.dart';
 import 'package:venera/network/proxy.dart';
 import 'package:venera/utils/init.dart';
@@ -212,6 +213,20 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
             if (args != null && args is! List) {
               throw "Args must be a list";
             }
+            if (App.isBackgroundTask) {
+              // A short-lived worker must not leave child isolates behind.
+              return Future.sync(() {
+                final callable = runCode(func);
+                if (callable is! JSInvokable) {
+                  throw "The provided code does not evaluate to a function.";
+                }
+                try {
+                  return callable.invoke(args ?? []);
+                } finally {
+                  callable.free();
+                }
+              });
+            }
             return JSPool().execute(func, args ?? []);
         }
       }
@@ -242,10 +257,7 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
         );
         var proxy = await getProxy();
         dio.httpClientAdapter = IOHttpClientAdapter(
-          createHttpClient: () {
-            return HttpClient()
-              ..findProxy = (uri) => proxy == null ? "DIRECT" : "PROXY $proxy";
-          },
+          createHttpClient: () => createIOHttpClient(proxy: proxy),
         );
         dio.interceptors.add(
           CookieManagerSql(SingleInstanceCookieJar.instance!),
@@ -294,8 +306,15 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
   void dispose() {
     _cache = null;
     _closed = true;
-    _engine?.close();
-    _engine?.port.close();
+    _dio?.close(force: true);
+    _dio = null;
+    try {
+      _engine?.close();
+    } finally {
+      // QuickJS can report leaked references after freeing its runtime.
+      _engine?.port.close();
+      _engine = null;
+    }
   }
 }
 

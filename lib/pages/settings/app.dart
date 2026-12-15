@@ -1,7 +1,10 @@
 part of 'settings_page.dart';
 
 class AppSettings extends StatefulWidget {
-  const AppSettings({super.key});
+  const AppSettings({super.key, this.deviceOnly = false, this.section});
+
+  final bool deviceOnly;
+  final String? section;
 
   @override
   State<AppSettings> createState() => _AppSettingsState();
@@ -17,160 +20,286 @@ class _AppSettingsState extends State<AppSettings> {
     };
   }
 
+  Future<void> _openSection(String section) async {
+    await context.to(
+      () => AppSettings(deviceOnly: widget.deviceOnly, section: section),
+    );
+    if (mounted) setState(() {});
+  }
+
+  Widget _themeSample(bool dark) {
+    final ink = dark ? const Color(0xFFAAA5B7) : const Color(0xFFDAD6E4);
+    return Container(
+      height: 56,
+      decoration: BoxDecoration(
+        color: dark ? const Color(0xFF24232A) : Colors.white,
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: ink.withValues(alpha: 0.5)),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Row(
+        children: [
+          Container(width: 8, color: ink.withValues(alpha: 0.2)),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.all(4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(height: 5, color: ink),
+                  const SizedBox(height: 6),
+                  Container(height: 9, color: ink.withValues(alpha: 0.3)),
+                  const SizedBox(height: 4),
+                  Container(height: 9, color: ink.withValues(alpha: 0.3)),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _themeModes() {
+    final colors = context.colorScheme;
+    const modes = {'system': 'System', 'light': 'Light', 'dark': 'Dark'};
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          'Theme Mode'.tl,
+          style: TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
+        ),
+        const SizedBox(height: 9),
+        IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final mode in modes.entries) ...[
+                if (mode.key != modes.keys.first) const SizedBox(width: 10),
+                Expanded(
+                  child: Semantics(
+                    selected: appdata.settings['theme_mode'] == mode.key,
+                    child: OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.all(10),
+                        foregroundColor: colors.onSurface,
+                        backgroundColor:
+                            appdata.settings['theme_mode'] == mode.key
+                            ? colors.primaryContainer.withValues(alpha: 0.4)
+                            : colors.surfaceContainerLow,
+                        side: BorderSide(
+                          color: appdata.settings['theme_mode'] == mode.key
+                              ? colors.primary
+                              : colors.outlineVariant,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                      onPressed: () {
+                        setState(
+                          () => appdata.settings['theme_mode'] = mode.key,
+                        );
+                        appdata.saveData();
+                        App.forceRebuild();
+                      },
+                      child: Column(
+                        children: [
+                          ExcludeSemantics(
+                            child: mode.key == 'system'
+                                ? Row(
+                                    children: [
+                                      Expanded(child: _themeSample(false)),
+                                      const SizedBox(width: 2),
+                                      Expanded(child: _themeSample(true)),
+                                    ],
+                                  )
+                                : _themeSample(mode.key == 'dark'),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            mode.value.tl,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return SmoothCustomScrollView(
-      scrollbarTopPadding: context.padding.top + 56,
-      slivers: [
-        SliverAppbar(title: Text("App".tl)),
-        _SettingsExpansionTile(
-          expansionKey: const PageStorageKey('appAppearanceGroup'),
-          initiallyExpanded: true,
-          icon: Icons.color_lens,
-          title: "Appearance".tl,
-          children: [
-            SelectSetting(
-              title: "Theme Mode".tl,
-              settingKey: "theme_mode",
-              optionTranslation: {
-                "system": "System".tl,
-                "light": "Light".tl,
-                "dark": "Dark".tl,
-              },
-              onChanged: () async {
-                App.forceRebuild();
-              },
-            ),
-            SelectSetting(
-              title: "Theme Color".tl,
-              settingKey: "color",
-              optionTranslation: {
-                "system": "System".tl,
-                "red": "Red".tl,
-                "pink": "Pink".tl,
-                "purple": "Purple".tl,
-                "green": "Green".tl,
-                "orange": "Orange".tl,
-                "blue": "Blue".tl,
-              },
-              onChanged: () async {
-                await App.init();
-                App.forceRebuild();
-              },
-            ),
-            if (App.isAndroid)
-              _SwitchSetting(
-                title: "Predictive Back Animation".tl,
-                subtitle: "Page follows the back gesture as you drag".tl,
-                settingKey: "enablePredictiveBack",
-                onChanged: () {
-                  App.forceRebuild();
-                },
+    final section =
+        widget.section ??
+        _settingsSectionForTitle(
+          widget.deviceOnly ? 10 : 0,
+          _SettingsJumpScope.targetOf(context),
+        );
+    return _SettingsPageView(
+      title: widget.deviceOnly ? 'Privacy & device' : 'Appearance & layout',
+      description: widget.deviceOnly
+          ? 'App lock, background activity and device controls'
+          : 'Make the app look and feel right for you',
+      section: section,
+      onOpenSection: _openSection,
+      intro: widget.deviceOnly ? null : _themeModes(),
+      sections: widget.deviceOnly
+          ? _deviceSections()
+          : [
+              _SettingsSection(
+                title: 'Appearance',
+                common: true,
+                icon: Icons.color_lens,
+                children: [
+                  SelectSetting(
+                    title: "Theme Color".tl,
+                    settingKey: "color",
+                    optionTranslation: {
+                      "system": "System".tl,
+                      "red": "Red".tl,
+                      "pink": "Pink".tl,
+                      "purple": "Purple".tl,
+                      "green": "Green".tl,
+                      "orange": "Orange".tl,
+                      "blue": "Blue".tl,
+                    },
+                    onChanged: () async {
+                      await App.init();
+                      App.forceRebuild();
+                    },
+                  ),
+                  SelectSetting(
+                    title: "Language".tl,
+                    settingKey: "language",
+                    optionTranslation: const {
+                      "system": "System",
+                      "zh-CN": "简体中文",
+                      "zh-TW": "繁體中文",
+                      "en-US": "English",
+                    },
+                    onChanged: () {
+                      App.forceRebuild();
+                    },
+                  ),
+                  _SwitchSetting(
+                    title: "Holiday effects".tl,
+                    settingKey: "holidayEffects",
+                  ),
+                ],
               ),
-            ListTile(
-              title: Text("Home Page Layout".tl),
-              subtitle: Text("Reorder or hide home sections".tl),
-              leading: const Icon(Icons.dashboard_customize_outlined),
-              trailing: const Icon(Icons.arrow_right),
-              onTap: () {
-                context.to(() => const HomeLayoutSettings());
-              },
-            ),
-            ListTile(
-              title: Text("Image Favorites Tabs".tl),
-              subtitle: Text(
-                "Reorder or hide the Tags / Authors / Comics tabs".tl,
+              _SettingsSection(
+                title: 'Layout and navigation',
+                common: true,
+                subtitle:
+                    'Home sections, image tabs, app icon and page transitions',
+                icon: Icons.dashboard_customize_outlined,
+                children: [
+                  if (App.isAndroid)
+                    _SwitchSetting(
+                      title: "Predictive Back Animation".tl,
+                      subtitle: "Page follows the back gesture as you drag".tl,
+                      settingKey: "enablePredictiveBack",
+                      onChanged: () {
+                        App.forceRebuild();
+                      },
+                    ),
+                  ListTile(
+                    title: Text("Home Page Layout".tl),
+                    subtitle: Text("Reorder or hide home sections".tl),
+                    leading: const Icon(Icons.dashboard_customize_outlined),
+                    trailing: const Icon(Icons.arrow_right),
+                    onTap: () {
+                      context.to(() => const HomeLayoutSettings());
+                    },
+                  ),
+                  ListTile(
+                    title: Text("Image Favorites Tabs".tl),
+                    subtitle: Text(
+                      "Reorder or hide the Tags / Authors / Comics tabs".tl,
+                    ),
+                    leading: const Icon(Icons.tab_outlined),
+                    trailing: const Icon(Icons.arrow_right),
+                    onTap: () {
+                      context.to(() => const ImageFavoritesTabsSettings());
+                    },
+                  ),
+                  if (LauncherIconService.isSupported)
+                    ListTile(
+                      title: Text("App Icon".tl),
+                      subtitle: Text(
+                        LauncherIconService.isWindowIconOnly
+                            ? "Choose the window and taskbar icon".tl
+                            : "Choose the home screen icon".tl,
+                      ),
+                      leading: const Icon(Icons.apps_outlined),
+                      trailing: const Icon(Icons.arrow_right),
+                      onTap: () {
+                        context.to(() => const LauncherIconSettings());
+                      },
+                    ),
+                ],
               ),
-              leading: const Icon(Icons.tab_outlined),
-              trailing: const Icon(Icons.arrow_right),
-              onTap: () {
-                context.to(() => const ImageFavoritesTabsSettings());
-              },
-            ),
-            if (LauncherIconService.isSupported)
-              ListTile(
-                title: Text("App Icon".tl),
-                subtitle: Text(
-                  LauncherIconService.isWindowIconOnly
-                      ? "Choose the window and taskbar icon".tl
-                      : "Choose the home screen icon".tl,
-                ),
-                leading: const Icon(Icons.apps_outlined),
-                trailing: const Icon(Icons.arrow_right),
-                onTap: () {
-                  context.to(() => const LauncherIconSettings());
-                },
-              ),
-          ],
-        ).toSliver(),
-        if (App.isAndroid)
-          _SettingsExpansionTile(
-            expansionKey: const PageStorageKey('appBackgroundGroup'),
-            initiallyExpanded: true,
-            icon: Icons.battery_saver,
-            title: "Background".tl,
-            children: const [_BatteryOptimizationSetting()],
-          ).toSliver(),
-        _SettingsExpansionTile(
-          expansionKey: const PageStorageKey('appUserGroup'),
-          initiallyExpanded: true,
-          icon: Icons.person_outline,
-          title: "User".tl,
-          children: [
-            SelectSetting(
-              title: "Language".tl,
-              settingKey: "language",
-              optionTranslation: const {
-                "system": "System",
-                "zh-CN": "简体中文",
-                "zh-TW": "繁體中文",
-                "en-US": "English",
-              },
-              onChanged: () {
-                App.forceRebuild();
-              },
-            ),
-            if (!App.isLinux) ...[
-              _SwitchSetting(
-                title: "Authorization Required".tl,
-                settingKey: "authorizationRequired",
-                onChanged: () async {
-                  var enabled = appdata.settings['authorizationRequired'];
-                  if (enabled) {
-                    // Just switched on: pick an unlock method and record its
-                    // credential. Revert if the user backs out or setup fails.
-                    var ok = await showAppLockSetup(context);
-                    if (!ok) {
-                      setState(() {
-                        appdata.settings['authorizationRequired'] = false;
-                      });
-                      appdata.saveData();
-                      return;
-                    }
-                  }
-                  setState(() {});
-                },
-              ),
-              if (appdata.settings['authorizationRequired'] == true)
-                _CallbackSetting(
-                  title: "Unlock method".tl,
-                  subtitle: _appLockTypeName(AppLock.type),
-                  actionTitle: "Change".tl,
-                  callback: () async {
-                    var ok = await showAppLockSetup(context);
-                    if (ok) setState(() {});
-                  },
-                ),
             ],
+    );
+  }
+
+  List<_SettingsSection> _deviceSections() {
+    return [
+      if (!App.isLinux)
+        _SettingsSection(
+          title: 'App lock',
+          icon: Icons.lock_outline,
+          common: true,
+          children: [
+            _SwitchSetting(
+              title: "Authorization Required".tl,
+              settingKey: "authorizationRequired",
+              onChanged: () async {
+                var enabled = appdata.settings['authorizationRequired'];
+                if (enabled) {
+                  // Just switched on: pick an unlock method and record its
+                  // credential. Revert if the user backs out or setup fails.
+                  var ok = await showAppLockSetup(context);
+                  if (!ok) {
+                    setState(() {
+                      appdata.settings['authorizationRequired'] = false;
+                    });
+                    appdata.saveData();
+                    return;
+                  }
+                }
+                setState(() {});
+              },
+            ),
+            if (appdata.settings['authorizationRequired'] == true)
+              _CallbackSetting(
+                title: "Unlock method".tl,
+                subtitle: _appLockTypeName(AppLock.type),
+                actionTitle: "Change".tl,
+                callback: () async {
+                  var ok = await showAppLockSetup(context);
+                  if (ok) setState(() {});
+                },
+              ),
           ],
-        ).toSliver(),
-        if (App.isWindows)
-          _SettingsExpansionTile(
-            expansionKey: const PageStorageKey('appWindowGroup'),
-            initiallyExpanded: true,
-            icon: Icons.web_asset,
-            title: "Window".tl,
-            children: [
+        ),
+      if (App.isAndroid || App.isDesktop)
+        _SettingsSection(
+          title: 'Device behavior',
+          icon: Icons.devices_outlined,
+          common: true,
+          children: [
+            if (App.isAndroid) const _BatteryOptimizationSetting(),
+            if (App.isWindows)
               _SwitchSetting(
                 title: "Minimize to tray".tl,
                 settingKey: "minimizeToTray",
@@ -180,10 +309,21 @@ class _AppSettingsState extends State<AppSettings> {
                   );
                 },
               ),
-            ],
-          ).toSliver(),
-      ],
-    );
+            if (App.isDesktop)
+              ListTile(
+                title: Text("Keyboard shortcuts".tl),
+                subtitle: Text(
+                  "Fullscreen, page turning and showing the window".tl,
+                ),
+                leading: const Icon(Icons.keyboard_outlined),
+                trailing: const Icon(Icons.arrow_right),
+                onTap: () {
+                  context.to(() => const KeyboardShortcutsSettings());
+                },
+              ),
+          ],
+        ),
+    ];
   }
 }
 
@@ -199,7 +339,8 @@ class _BatteryOptimizationSetting extends StatefulWidget {
 }
 
 class _BatteryOptimizationSettingState
-    extends State<_BatteryOptimizationSetting> with WidgetsBindingObserver {
+    extends State<_BatteryOptimizationSetting>
+    with WidgetsBindingObserver {
   bool? _ignoring;
 
   @override
@@ -235,8 +376,9 @@ class _BatteryOptimizationSettingState
     final subtitle = ignoring == null
         ? "Checking".tl
         : (ignoring
-            ? "Battery optimization disabled".tl
-            : "Battery optimization enabled, background tasks may be frozen".tl);
+              ? "Battery optimization disabled".tl
+              : "Battery optimization enabled, background tasks may be frozen"
+                    .tl);
     return ListTile(
       title: Text("Ignore Battery Optimization".tl),
       subtitle: Text(subtitle),
@@ -260,313 +402,10 @@ class _BatteryOptimizationSettingState
   }
 }
 
-class LogsPage extends StatefulWidget {
-  const LogsPage({super.key});
+enum _WebdavTransfer { listing, upload, download }
 
-  @override
-  State<LogsPage> createState() => _LogsPageState();
-}
-
-class _LogsPageState extends State<LogsPage> {
-  String logLevelToShow = "all";
-
-  @override
-  Widget build(BuildContext context) {
-    var logToShow = logLevelToShow == "all"
-        ? Log.logs
-        : Log.logs.where((log) => log.level.name == logLevelToShow).toList();
-    return Scaffold(
-      appBar: Appbar(
-        title: Text("Logs".tl),
-        actions: [
-          IconButton(
-            onPressed: () => setState(() {
-              final RelativeRect position = RelativeRect.fromLTRB(
-                MediaQuery.of(context).size.width,
-                MediaQuery.of(context).padding.top + kToolbarHeight,
-                0.0,
-                0.0,
-              );
-              showMenu(
-                context: context,
-                position: position,
-                items: [
-                  PopupMenuItem(
-                    child: Text("all"),
-                    onTap: () => setState(() => logLevelToShow = "all"),
-                  ),
-                  PopupMenuItem(
-                    child: Text("info"),
-                    onTap: () => setState(() => logLevelToShow = "info"),
-                  ),
-                  PopupMenuItem(
-                    child: Text("warning"),
-                    onTap: () => setState(() => logLevelToShow = "warning"),
-                  ),
-                  PopupMenuItem(
-                    child: Text("error"),
-                    onTap: () => setState(() => logLevelToShow = "error"),
-                  ),
-                ],
-              );
-            }),
-            icon: const Icon(Icons.filter_alt_outlined),
-          ),
-          IconButton(
-            onPressed: () => setState(() {
-              final RelativeRect position = RelativeRect.fromLTRB(
-                MediaQuery.of(context).size.width,
-                MediaQuery.of(context).padding.top + kToolbarHeight,
-                0.0,
-                0.0,
-              );
-              showMenu(
-                context: context,
-                position: position,
-                items: [
-                  PopupMenuItem(
-                    child: Text("Clear".tl),
-                    onTap: () => setState(() => Log.clear()),
-                  ),
-                  PopupMenuItem(
-                    child: Text("Disable Length Limitation".tl),
-                    onTap: () {
-                      Log.ignoreLimitation = true;
-                      context.showMessage(
-                        message: "Only valid for this run".tl,
-                      );
-                    },
-                  ),
-                  PopupMenuItem(
-                    child: Text(
-                      Log.verboseNetwork
-                          ? "Stop Logging All Requests".tl
-                          : "Log All Network Requests".tl,
-                    ),
-                    onTap: () {
-                      var enable = !Log.verboseNetwork;
-                      appdata.settings['verboseNetworkLog'] = enable;
-                      Log.syncVerboseNetwork(enable);
-                      appdata.saveData();
-                      context.showMessage(
-                        message: enable
-                            ? "Recording every request. This uses more battery; turn it off when done."
-                                .tl
-                            : "Only failed requests are recorded now.".tl,
-                      );
-                    },
-                  ),
-                  PopupMenuItem(
-                    child: Text("Export".tl),
-                    onTap: () {
-                      // Buffered lines would otherwise be missing from the file.
-                      Log.flush();
-                      saveLog(Log().toString());
-                    },
-                  ),
-                ],
-              );
-            }),
-            icon: const Icon(Icons.more_horiz),
-          ),
-        ],
-      ),
-      body: ListView.builder(
-        reverse: true,
-        controller: ScrollController(),
-        itemCount: logToShow.length,
-        itemBuilder: (context, index) {
-          index = logToShow.length - index - 1;
-          return Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: SelectionArea(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Container(
-                        decoration: BoxDecoration(
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.surfaceContainerHighest,
-                          borderRadius: const BorderRadius.all(
-                            Radius.circular(16),
-                          ),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(5, 0, 5, 1),
-                          child: Text(logToShow[index].title),
-                        ),
-                      ),
-                      const SizedBox(width: 3),
-                      Container(
-                        decoration: BoxDecoration(
-                          color: [
-                            Theme.of(context).colorScheme.error,
-                            Theme.of(context).colorScheme.errorContainer,
-                            Theme.of(context).colorScheme.primaryContainer,
-                          ][logToShow[index].level.index],
-                          borderRadius: const BorderRadius.all(
-                            Radius.circular(16),
-                          ),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(5, 0, 5, 1),
-                          child: Text(
-                            logToShow[index].level.name,
-                            style: TextStyle(
-                              color: logToShow[index].level.index == 0
-                                  ? Colors.white
-                                  : Colors.black,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  Text(logToShow[index].content),
-                  Text(
-                    logToShow[index].time.toString().replaceAll(
-                      RegExp(r"\.\w+"),
-                      "",
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: () {
-                      Clipboard.setData(
-                        ClipboardData(text: logToShow[index].content),
-                      );
-                    },
-                    child: Text("Copy".tl),
-                  ),
-                  const Divider(),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  void saveLog(String log) async {
-    saveFile(data: utf8.encode(log), filename: 'log.txt');
-  }
-}
-
-/// A user-facing group of settings that can be excluded from WebDAV sync.
-///
-/// The stored value is still the raw comma-joined key list the sync layer
-/// consumes ([Appdata._disableSync] / syncdata.json); this just maps those
-/// opaque keys onto a labeled, checkable category so users don't have to know
-/// (or read the source for) internal field names.
-class _SkipSyncCategory {
-  const _SkipSyncCategory(this.label, this.description, this.keys);
-
-  /// Translation key for the category name.
-  final String label;
-
-  /// Translation key for the one-line explanation.
-  final String description;
-
-  /// The setting keys this category toggles together.
-  final List<String> keys;
-}
-
-/// The categories offered in the skip-sync picker. Only settings that actually
-/// sync belong here — device-local ones (proxy, app lock, webdav creds, ...)
-/// are already force-excluded in [Appdata._disableSync] and would be redundant.
-const _skipSyncCategories = <_SkipSyncCategory>[
-  _SkipSyncCategory(
-    "Appearance",
-    "Theme color, light/dark mode, comic tile layout",
-    ["color", "theme_mode", "comicDisplayMode", "comicTileScale"],
-  ),
-  _SkipSyncCategory(
-    "Reading Options",
-    "Reader mode, page-turn, image enhance and other reading options",
-    [
-      "readerMode",
-      "enableContinuousChapterReading",
-      "readerScreenPicNumberForLandscape",
-      "readerScreenPicNumberForPortrait",
-      "enableTapToTurnPages",
-      "reverseTapToTurnPages",
-      "enableCustomTapZones",
-      "tapZoneTop",
-      "tapZoneBottom",
-      "tapZoneLeft",
-      "tapZoneRight",
-      "enablePageAnimation",
-      "autoPageTurningInterval",
-      "enableLongPressToZoom",
-      "longPressZoomPosition",
-      "enableTurnPageByVolumeKey",
-      "enableClockAndBatteryInfoInReader",
-      "showPageNumberInReader",
-      "showSingleImageOnFirstPage",
-      "enableDoubleTapToZoom",
-      "reverseChapterOrder",
-      "showSystemStatusBar",
-      "readerScrollSpeed",
-      "readerCenterPageOnTurn",
-      "readerPageSpacing",
-      "comicListDisplayMode",
-      "galleryFillScreen",
-      "readerBackgroundColor",
-      "readerNightModeFollowSystem",
-      "readerNightModeColor",
-      "readerNightModeIntensity",
-      "enableReaderImageEnhance",
-      "readerImageEnhanceStrength",
-      "readerImageEnhanceClarity",
-      "readerImageEnhanceContrast",
-      "readerImageEnhanceVibrance",
-      "limitImageWidth",
-      "preloadImageCount",
-      "showChapterComments",
-      "commentsFontSize",
-      "showChapterCommentsAtEnd",
-    ],
-  ),
-  _SkipSyncCategory(
-    "Explore",
-    "Explore pages, categories, search options and content filters",
-    [
-      "explore_pages",
-      "categories",
-      "searchSources",
-      "defaultSearchTarget",
-      "autoAddLanguageFilter",
-      "blockedWords",
-      "blockedCommentWords",
-      "showFavoriteStatusOnTile",
-      "showHistoryStatusOnTile",
-      "showReadLaterStatusOnTile",
-    ],
-  ),
-  _SkipSyncCategory(
-    "Favorites",
-    "Favorite folders, sort order and quick-favorite options",
-    [
-      "favorites",
-      "newFavoriteAddTo",
-      "moveFavoriteAfterRead",
-      "quickFavorite",
-      "quickCollectImage",
-      "autoFavoriteCover",
-      "onClickFavorite",
-      "localFavoritesFirst",
-      "autoCloseFavoritePanel",
-    ],
-  ),
-  _SkipSyncCategory(
-    "Comic Source list",
-    "The subscribed comic source list",
-    ["comicSourceLibraries", "comicSourceListUrl"],
-  ),
-];
+Color _webdavOkColor(BuildContext context) =>
+    Color(context.isDarkMode ? 0xff87d5b8 : 0xff1e765e);
 
 class _WebdavSetting extends StatefulWidget {
   const _WebdavSetting();
@@ -576,18 +415,27 @@ class _WebdavSetting extends StatefulWidget {
 }
 
 class _WebdavSettingState extends State<_WebdavSetting> {
-  String url = "";
-  String user = "";
-  String pass = "";
-  String disableSync = "";
+  final _dataSync = DataSync();
+  final _url = TextEditingController();
+  final _user = TextEditingController();
+  final _pass = TextEditingController();
+  final _focus = List.generate(3, (_) => FocusNode());
 
+  /// The url, user and password last persisted.
+  List<String> _saved = const ['', '', ''];
+  String disableSync = "";
   WebdavSyncMode syncMode = WebdavSyncMode.realtime;
 
-  bool syncLocalComicImages = false;
+  bool isSaving = false;
+  bool _initialSync = false;
+  bool _obscure = true;
+  _WebdavTransfer? _transfer;
 
-  bool isTesting = false;
-
-  bool isTestingConnection = false;
+  bool _testing = false;
+  bool? _testOk;
+  String _testMessage = "";
+  int _testRun = 0;
+  int _syncRun = 0;
 
   @override
   void initState() {
@@ -598,536 +446,929 @@ class _WebdavSettingState extends State<_WebdavSetting> {
     if (appdata.settings['disableSyncFields'].trim().isNotEmpty) {
       disableSync = appdata.settings['disableSyncFields'];
     }
-    var configs = appdata.settings['webdav'] as List;
-    if (configs.whereType<String>().length == 3) {
-      url = configs[0];
-      user = configs[1];
-      pass = configs[2];
+    final configs = (appdata.settings['webdav'] as List).whereType<String>();
+    if (configs.length == 3) _saved = configs.toList();
+    _url.text = _saved[0];
+    _user.text = _saved[1];
+    _pass.text = _saved[2];
+    for (final node in _focus) {
+      node.addListener(_onFocus);
     }
-    // Reads through the legacy-webdavAutoSync migration in DataSync.syncMode.
-    // Still needed here: the QR share/scan and Save paths carry the mode even
-    // though the mode/retention/proxy selectors now live in _WebdavSyncOptions.
-    syncMode = DataSync().syncMode;
-    syncLocalComicImages = appdata.settings['syncLocalComicImages'] ?? false;
+    // QR share/scan and Save carry the mode; its selector lives on the page.
+    syncMode = _dataSync.syncMode;
+    _dataSync.addListener(_onSyncChanged);
   }
 
-  /// True when every key of [category] is currently in the skip list.
-  bool _isCategorySkipped(_SkipSyncCategory category) {
-    final current = appdata.splitField(disableSync).toSet();
-    return category.keys.every(current.contains);
-  }
-
-  int _skipSyncSelectedCount() {
-    return _skipSyncCategories.where(_isCategorySkipped).length;
-  }
-
-  String _skipSyncSummary() {
-    final selected =
-        _skipSyncCategories.where(_isCategorySkipped).map((c) => c.label.tl);
-    if (selected.isEmpty) {
-      return "None".tl;
+  @override
+  void dispose() {
+    _dataSync.removeListener(_onSyncChanged);
+    for (final node in _focus) {
+      node.dispose();
     }
-    return selected.join("、");
+    _url.dispose();
+    _user.dispose();
+    _pass.dispose();
+    super.dispose();
   }
 
-  /// Rebuilds [disableSync] from the checked categories plus any preserved
-  /// unknown keys, then persists it. Called on every checkbox toggle so the
-  /// choice survives even without tapping Save (parity with the mode/proxy
-  /// selectors which also persist immediately).
-  void _setCategorySkipped(_SkipSyncCategory category, bool skip) {
-    final current = appdata.splitField(disableSync).toSet();
-    if (skip) {
-      current.addAll(category.keys);
-    } else {
-      current.removeAll(category.keys);
-    }
+  void _onFocus() {
+    if (mounted) setState(() {});
+  }
+
+  void _onSyncChanged() {
+    if (mounted) setState(() {});
+  }
+
+  bool get _dirty =>
+      _url.text.trim() != _saved[0].trim() ||
+      _user.text.trim() != _saved[1].trim() ||
+      _pass.text != _saved[2];
+
+  bool get _filled =>
+      _url.text.trim().isNotEmpty &&
+      _user.text.trim().isNotEmpty &&
+      _pass.text.trim().isNotEmpty;
+
+  bool get _configured => _saved.every((value) => value.trim().isNotEmpty);
+
+  bool get _syncing =>
+      _initialSync || _dataSync.isUploading || _dataSync.isDownloading;
+
+  /// Any edit invalidates a finished or running connection test.
+  void _onEdited() {
     setState(() {
-      disableSync = current.join(", ");
-      appdata.settings['disableSyncFields'] = disableSync;
-      appdata.saveData();
+      _testRun++;
+      _testing = false;
+      _testOk = null;
     });
   }
 
-  void _editSkipSyncFields() {
-    showDialog(
-      context: context,
-      builder: (dialogContext) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return ContentDialog(
-              title: "Skip Sync Items".tl,
-              content: SizedBox(
-                // Cap to the viewport so the fixed-width content never
-                // overflows the dialog on narrow phones (ContentDialog wraps
-                // this in an IntrinsicWidth, so a bare 400 could exceed the
-                // available width). A plain min() avoids a LayoutBuilder,
-                // which crashes inside that IntrinsicWidth.
-                width: context.width < 420 ? context.width - 48 : 400,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      "Chosen categories stay on this device only: they are never uploaded, and won't be overwritten by other devices."
-                          .tl,
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: context.colorScheme.outline,
-                      ),
-                    ).paddingHorizontal(8),
-                    const SizedBox(height: 8),
-                    ..._skipSyncCategories.map((category) {
-                      return CheckboxListTile(
-                        contentPadding: EdgeInsets.zero,
-                        controlAffinity: ListTileControlAffinity.leading,
-                        value: _isCategorySkipped(category),
-                        title: Text(category.label.tl),
-                        subtitle: Text(
-                          category.description.tl,
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                        onChanged: (v) {
-                          _setCategorySkipped(category, v ?? false);
-                          // Reflect the toggle in this dialog and in the field
-                          // summary behind it.
-                          setDialogState(() {});
-                        },
-                      );
-                    }),
-                  ],
-                ),
-              ),
-              actions: [
-                Button.filled(
-                  onPressed: dialogContext.pop,
-                  child: Text("Done".tl),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
+  void _toast(String message) {
+    (mounted ? context : App.rootContext).showMessage(message: message);
   }
 
-  /// Shows the current config as a PIN-encrypted QR code for another device to
-  /// scan. Available on every platform (the "generate" side, incl. desktop).
+  /// Shows the form's config as a PIN-encrypted QR code for another device.
   void _showConfigQr() {
-    if (url.trim().isEmpty || user.trim().isEmpty || pass.isEmpty) {
-      context.showMessage(
-        message: "Fill in URL, username and password first".tl,
-      );
-      return;
-    }
     showSyncConfigQrDialog(
       context,
       SyncConfigPayload(
-        url: url.trim(),
-        user: user.trim(),
-        pass: pass,
-        // The payload keeps its legacy boolean shape so older installs can
-        // scan it; the three-way tier collapses to "any automation vs none".
+        url: _url.text.trim(),
+        user: _user.text.trim(),
+        pass: _pass.text,
+        // Legacy boolean shape so older installs can still scan it.
         autoSync: syncMode != WebdavSyncMode.manual,
         disableSyncFields: disableSync,
       ),
     );
   }
 
-  /// Probes the WebDAV credentials the form currently holds (which may include
-  /// unsaved edits or a fresh QR scan) and reports whether the server is
-  /// reachable and the login is accepted, without saving or syncing anything.
-  void _testConnection() async {
-    if (url.trim().isEmpty || user.trim().isEmpty || pass.isEmpty) {
-      context.showMessage(
-        message: "Fill in URL, username and password first".tl,
-      );
-      return;
-    }
+  /// Probes the values in the form, saved or not, without syncing anything.
+  Future<void> _testConnection() async {
+    final run = ++_testRun;
     setState(() {
-      isTestingConnection = true;
+      _testing = true;
+      _testOk = null;
     });
-    var result = await DataSync().testConnection(
-      url: url,
-      user: user,
-      pass: pass,
+    final result = await _dataSync.testConnection(
+      url: _url.text,
+      user: _user.text,
+      pass: _pass.text,
     );
-    if (!mounted) return;
+    if (!mounted || run != _testRun) return;
     setState(() {
-      isTestingConnection = false;
+      _testing = false;
+      _testOk = !result.error;
+      _testMessage = result.error
+          ? "Connection failed: @error".tlParams({
+              "error": result.errorMessage ?? "",
+            })
+          : "Connection successful".tl;
     });
-    if (result.error) {
-      context.showMessage(
-        message: "Connection failed: @error"
-            .tlParams({"error": result.errorMessage ?? ""}),
-      );
-    } else {
-      context.showMessage(message: "Connection successful".tl);
-    }
   }
 
-  /// Scans another device's QR code, fills the form with the recovered config,
-  /// and applies it immediately (no separate Save tap needed). Mobile only —
-  /// the button is hidden on desktop.
-  void _scanConfigQr() async {
+  /// Fills the form from another device's QR code and saves it right away.
+  Future<void> _scanConfigQr() async {
     final payload = await scanAndDecodeSyncConfig(context);
     if (payload == null || !mounted) return;
     setState(() {
-      url = payload.url;
-      user = payload.user;
-      pass = payload.pass;
+      _url.text = payload.url;
+      _user.text = payload.user;
+      _pass.text = payload.pass;
       // Legacy boolean → tier: false was "nothing automatic".
       syncMode = payload.autoSync
           ? WebdavSyncMode.realtime
           : WebdavSyncMode.manual;
       disableSync = payload.disableSyncFields;
+      _testRun++;
+      _testing = false;
+      _testOk = null;
     });
-    // Persist and sync right away — the scan already carries a complete,
-    // validated config, so requiring a manual Save afterwards is redundant.
     await _saveConfig();
   }
 
-  /// Persists the WebDAV config the form currently holds, then runs a
-  /// best-effort initial sync (unless the tier is manual). Pops the settings
-  /// page when done. Shared by the Save button and the QR-scan handler.
+  /// Persists the config, then starts one initial sync outside the form.
   Future<void> _saveConfig() async {
-    if (url.trim().isEmpty && user.trim().isEmpty && pass.trim().isEmpty) {
-      appdata.settings['webdav'] = [];
-      // Persist the tier the form holds (it may come from a QR scan that is
-      // only applied on Save). With no config the tier stays inert —
-      // everything gates on isConfigured — and activates once a config is
-      // added (#67 semantics).
-      DataSync().setSyncMode(syncMode);
-      appdata.saveData();
-      context.showMessage(message: "Saved".tl);
-      App.rootPop();
+    if (isSaving) return;
+    final url = _url.text.trim(), user = _user.text.trim(), pass = _pass.text;
+    final cleared = url.isEmpty && user.isEmpty && pass.trim().isEmpty;
+    if (!cleared && !_filled) {
+      _toast("Fill in the address, username and password first".tl);
       return;
     }
-
-    final config = [url.trim(), user.trim(), pass];
+    setState(() => isSaving = true);
+    final previousConfig = appdata.settings['webdav'];
+    final previousDisabledFields = appdata.settings['disableSyncFields'];
+    final mode = syncMode;
+    final config = cleared ? <String>[] : [url, user, pass];
     appdata.settings['webdav'] = config;
     appdata.settings['disableSyncFields'] = disableSync;
-    DataSync().setSyncMode(syncMode);
-
-    // Persisting the configuration always succeeds at this point. The initial
-    // sync below is best-effort: its result is only surfaced as a hint and
-    // never rolls the config back.
-    appdata.saveData();
-
-    if (syncMode == WebdavSyncMode.manual) {
-      // No automatic uploads wanted; skip the immediate test sync too — the
-      // user triggers everything by hand.
-      context.showMessage(message: "Saved".tl);
-      App.rootPop();
+    try {
+      // The explicit sync below owns this save; no second debounced upload.
+      await appdata.saveData(false);
+    } catch (e, s) {
+      appdata.settings['webdav'] = previousConfig;
+      appdata.settings['disableSyncFields'] = previousDisabledFields;
+      Log.error('Save WebDAV config', e, s);
+      if (mounted) {
+        setState(() => isSaving = false);
+        context.showMessage(message: '${"Error".tl}: $e');
+      }
       return;
     }
-
-    setState(() {
-      isTesting = true;
-    });
-    // Use syncData() instead of uploadData() so a fresh install with no local
-    // data downloads the remote backup instead of being blocked by the
-    // empty-data upload guards.
-    var syncResult = await DataSync().syncData();
+    _dataSync.setSyncMode(mode, settle: false);
+    // Runs even if the form was dismissed while saving.
+    if (config.isNotEmpty && mode != WebdavSyncMode.manual) _runInitialSync();
     if (!mounted) return;
     setState(() {
-      isTesting = false;
+      isSaving = false;
+      _saved = cleared ? const ['', '', ''] : [url, user, pass];
     });
-    if (syncResult.error) {
-      context.showMessage(
-        message: "Saved, but sync failed: @error"
-            .tlParams({"error": syncResult.errorMessage ?? ""}),
-      );
-    } else {
-      context.showMessage(message: "Saved".tl);
-    }
-    App.rootPop();
+    context.showMessage(message: "Saved".tl);
   }
 
-  void _showRemoteBackupList(BuildContext context) async {
-    // The settings page lives inside the nested navigator created by
-    // showPopUpWidget, but showDialog pushes onto the ROOT navigator by
-    // default. Pop the same (root) navigator we pushed the spinner onto,
-    // otherwise the spinner is never dismissed and resurfaces as a stuck
-    // loading dialog after later dialogs are closed.
-    final rootNavigator = Navigator.of(context, rootNavigator: true);
-    showDialog(
-      context: context,
-      builder: (ctx) => const Center(child: CircularProgressIndicator()),
+  void _runInitialSync() {
+    final run = ++_syncRun;
+    if (mounted) setState(() => _initialSync = true);
+    unawaited(
+      _dataSync
+          .syncData()
+          .then<void>(
+            (_) {},
+            onError: (Object e, StackTrace s) => Log.error('Data Sync', e, s),
+          )
+          .whenComplete(() {
+            if (mounted && run == _syncRun) {
+              setState(() => _initialSync = false);
+            }
+          }),
     );
-    var result = await DataSync().listRemoteBackups();
-    if (context.mounted) rootNavigator.pop();
-    if (result.error) {
-      if (context.mounted) {
-        context.showMessage(message: result.errorMessage!);
-      }
-      return;
-    }
-    var backups = result.data;
-    if (backups.isEmpty) {
-      if (context.mounted) {
-        context.showMessage(message: "No backups found".tl);
-      }
-      return;
-    }
-    if (!context.mounted) return;
-    var selected = await showDialog<RemoteBackupInfo>(
-      context: context,
-      builder: (ctx) => _RemoteBackupListDialog(backups: backups),
-    );
-    if (selected == null || !context.mounted) return;
-    _confirmAndDownload(context, selected);
   }
 
-  void _confirmAndDownload(BuildContext context, RemoteBackupInfo backup) {
-    showDialog(
+  void _confirmUpload() {
+    showConfirmDialog(
       context: context,
-      builder: (ctx) => ContentDialog(
-        title: "Confirm Download".tl,
-        content: Text(
-          "This will overwrite all local data. Continue?".tl,
-        ),
-        actions: [
-          Button.filled(
-            onPressed: () async {
-              Navigator.of(ctx).pop();
-              var result =
-                  await DataSync().downloadSpecificBackup(backup.fileName);
-              if (context.mounted) {
-                if (result.error) {
-                  context.showMessage(message: result.errorMessage!);
-                } else {
-                  context.showMessage(message: "Download successful".tl);
-                }
-              }
-            },
-            child: Text("Confirm".tl),
-          ),
-          Button.outlined(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: Text("Cancel".tl),
-          ),
-        ],
-      ),
+      title: "Upload to the cloud?".tl,
+      content:
+          "This device's data will be uploaded as the latest backup. Other devices get it the next time they sync."
+              .tl,
+      confirmText: "Upload",
+      icon: Icons.cloud_upload_outlined,
+      onConfirm: () async {
+        if (mounted) setState(() => _transfer = _WebdavTransfer.upload);
+        // Explicit publish: this device wins even if it trails the server
+        // (#86 guard is for automatic uploads only).
+        final result = await _dataSync.uploadData(force: true);
+        if (mounted) setState(() => _transfer = null);
+        _toast(result.error ? result.errorMessage! : "Upload successful".tl);
+      },
+    );
+  }
+
+  Future<void> _pickBackupToDownload() async {
+    setState(() => _transfer = _WebdavTransfer.listing);
+    final result = await _dataSync.listRemoteBackups();
+    if (!mounted) return;
+    setState(() => _transfer = null);
+    if (result.error || result.data.isEmpty) {
+      _toast(result.error ? result.errorMessage! : "No backups found".tl);
+      return;
+    }
+    final backup = await showDialog<RemoteBackupInfo>(
+      context: context,
+      builder: (_) => _RemoteBackupListDialog(backups: result.data),
+    );
+    if (backup == null || !mounted) return;
+    showConfirmDialog(
+      context: context,
+      title: "Confirm Download".tl,
+      content: "This will overwrite all local data. Continue?".tl,
+      confirmText: "Download",
+      destructive: true,
+      icon: Icons.cloud_download_outlined,
+      onConfirm: () async {
+        if (mounted) setState(() => _transfer = _WebdavTransfer.download);
+        final result = await _dataSync.downloadSpecificBackup(backup.fileName);
+        if (mounted) setState(() => _transfer = null);
+        _toast(result.error ? result.errorMessage! : "Download successful".tl);
+      },
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    final mobile = App.isAndroid || App.isIOS || App.isOhos;
+    final labelStyle = Theme.of(
+      context,
+    ).textTheme.bodyMedium!.copyWith(fontSize: 14);
+    final labelWidth = _labelWidth(context, labelStyle);
+    Widget field(int index, String label, TextEditingController controller) =>
+        _buildField(context, index, label, controller, labelStyle, labelWidth);
     return PopUpWidgetScaffold(
-      title: "Webdav",
+      title: "WebDAV Sync".tl,
       body: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
         child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const SizedBox(height: 12),
-            TextField(
-              decoration: InputDecoration(
-                labelText: "URL",
-                hintText: "A valid WebDav directory URL".tl,
-                border: OutlineInputBorder(),
-              ),
-              controller: TextEditingController(text: url),
-              onChanged: (value) => url = value,
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              decoration: InputDecoration(
-                labelText: "Username".tl,
-                border: const OutlineInputBorder(),
-              ),
-              controller: TextEditingController(text: user),
-              onChanged: (value) => user = value,
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              decoration: InputDecoration(
-                labelText: "Password".tl,
-                border: const OutlineInputBorder(),
-              ),
-              controller: TextEditingController(text: pass),
-              onChanged: (value) => pass = value,
-            ),
-            const SizedBox(height: 12),
-            InkWell(
-              onTap: _editSkipSyncFields,
-              borderRadius: BorderRadius.circular(4),
-              child: InputDecorator(
-                decoration: InputDecoration(
-                  labelText: "Skip Sync Items (Optional)".tl,
-                  helperText:
-                      "Keep chosen categories device-specific; they won't sync."
-                          .tl,
-                  helperMaxLines: 2,
-                  border: const OutlineInputBorder(),
-                  suffixIcon: const Icon(Icons.chevron_right),
-                ),
-                child: Text(
-                  _skipSyncSummary(),
-                  style: TextStyle(
-                    color: _skipSyncSelectedCount() == 0
-                        ? Theme.of(context).hintColor
-                        : null,
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Row(
+            _buildStatus(context, mobile),
+            _groupTitle(context, "Server"),
+            _WebdavGroup(
               children: [
-                Expanded(
-                  child: Button.outlined(
-                    onPressed: _showConfigQr,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.qr_code_2, size: 18),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            "Show Config QR".tl,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                if (App.isAndroid || App.isIOS) ...[
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Button.outlined(
-                      onPressed: _scanConfigQr,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(Icons.qr_code_scanner, size: 18),
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: Text(
-                              "Scan to Import".tl,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
+                field(0, "URL", _url),
+                field(1, "Username", _user),
+                field(2, "Password", _pass),
               ],
             ),
-            const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              child: Button.outlined(
-                isLoading: isTestingConnection,
-                onPressed: _testConnection,
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
+              child: Text(
+                "Backups are stored in this folder. Enter the same address on each device to sync them with each other."
+                    .tl,
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.55,
+                  color: context.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+            _groupTitle(context, "Manual sync"),
+            _buildTransfers(context),
+            _groupTitle(context, "Other devices"),
+            _buildDevices(context, mobile),
+          ],
+        ),
+      ),
+      bottomBar: _buildFooter(context),
+    );
+  }
+
+  /// Wide enough for the longest label at the current text scale.
+  double _labelWidth(BuildContext context, TextStyle style) {
+    final effective = DefaultTextStyle.of(context).style.merge(style);
+    var width = 64.0;
+    for (final label in ["URL", "Username", "Password"]) {
+      final painter = TextPainter(
+        text: TextSpan(text: label.tl, style: effective),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+        maxLines: 1,
+      )..layout();
+      if (painter.width > width) width = painter.width;
+      painter.dispose();
+    }
+    final limit = MediaQuery.sizeOf(context).width * 0.35;
+    return (width > limit ? limit : width).ceilToDouble();
+  }
+
+  Widget _groupTitle(BuildContext context, String title) => Padding(
+    padding: const EdgeInsets.fromLTRB(4, 20, 4, 8),
+    child: Text(
+      title.tl,
+      style: TextStyle(
+        fontSize: 13,
+        color: context.colorScheme.onSurfaceVariant,
+      ),
+    ),
+  );
+
+  Widget _buildField(
+    BuildContext context,
+    int index,
+    String label,
+    TextEditingController controller,
+    TextStyle labelStyle,
+    double labelWidth,
+  ) {
+    final colors = context.colorScheme;
+    final focused = _focus[index].hasFocus;
+    final isPassword = index == 2;
+    // Always colored: toggling a null color would rebuild the field and drop
+    // its focus and input connection.
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 150),
+      constraints: const BoxConstraints(minHeight: 52),
+      color: colors.primary.withValues(alpha: focused ? 0.07 : 0),
+      padding: const EdgeInsets.only(left: 16, right: 6),
+      child: Row(
+        children: [
+          SizedBox(
+            width: labelWidth,
+            child: Text(
+              label.tl,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: labelStyle.copyWith(
+                color: focused ? colors.primary : colors.onSurface,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextField(
+              controller: controller,
+              focusNode: _focus[index],
+              obscureText: isPassword && _obscure,
+              keyboardType: index == 0 ? TextInputType.url : null,
+              textInputAction: isPassword
+                  ? TextInputAction.done
+                  : TextInputAction.next,
+              autocorrect: false,
+              enableSuggestions: false,
+              onChanged: (_) => _onEdited(),
+              style: const TextStyle(fontSize: 14),
+              decoration: InputDecoration(
+                hintText: index == 0
+                    ? "https://dav.example.com/venera/"
+                    : "Required".tl,
+                hintStyle: TextStyle(
+                  color: colors.onSurfaceVariant.withValues(alpha: 0.55),
+                ),
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                filled: false,
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(vertical: 16),
+              ),
+            ),
+          ),
+          if (isPassword)
+            IconButton(
+              tooltip: (_obscure ? "Show password" : "Hide password").tl,
+              iconSize: 20,
+              color: colors.onSurfaceVariant,
+              icon: Icon(
+                _obscure
+                    ? Icons.visibility_outlined
+                    : Icons.visibility_off_outlined,
+              ),
+              onPressed: () => setState(() => _obscure = !_obscure),
+            )
+          else
+            const SizedBox(width: 10),
+        ],
+      ),
+    );
+  }
+
+  String _logTime(Map<String, dynamic> log) {
+    final time = DateTime.fromMillisecondsSinceEpoch(log['time'] as int? ?? 0);
+    final now = DateTime.now();
+    String two(int value) => value.toString().padLeft(2, '0');
+    final clock = '${two(time.hour)}:${two(time.minute)}';
+    if (DateUtils.isSameDay(time, now)) return '${"Today".tl} $clock';
+    if (DateUtils.isSameDay(time, now.subtract(const Duration(days: 1)))) {
+      return '${"Yesterday".tl} $clock';
+    }
+    return '${time.year}-${two(time.month)}-${two(time.day)} $clock';
+  }
+
+  Widget _buildStatus(BuildContext context, bool mobile) {
+    final colors = context.colorScheme;
+    var icon = Icons.cloud_outlined;
+    var tone = colors.onSurfaceVariant;
+    var title = "Not synced yet".tl;
+    var detail = "Use Upload or Download below to sync manually.".tl;
+    var showScan = false;
+    if (_syncing) {
+      icon = Icons.sync;
+      tone = colors.primary;
+      title = "Syncing…".tl;
+      detail = _dataSync.isDownloading
+          ? "Downloading".tl
+          : _dataSync.isUploading
+          ? "Uploading".tl
+          : "A first sync runs after saving".tl;
+    } else if (!_configured) {
+      icon = Icons.cloud_off_outlined;
+      title = "WebDAV is not connected".tl;
+      detail =
+          "Fill in the server details and save. Favorites, history and settings then sync across your devices."
+              .tl;
+      showScan = mobile;
+    } else {
+      // Image passes have their own log entries; only data transfers count.
+      final log = _dataSync.syncLogs
+          .where((e) => e['action'] == 'upload' || e['action'] == 'download')
+          .firstOrNull;
+      final upload = log?['action'] == 'upload';
+      final failedLog = log != null && log['success'] == false;
+      final error = _dataSync.lastError ?? (failedLog ? log['error'] : null);
+      if (error != null || failedLog) {
+        icon = Icons.sync_problem;
+        tone = colors.error;
+        title = "Last sync failed".tl;
+        detail = [
+          if (failedLog)
+            '${_logTime(log)} · ${(upload ? "Upload failed" : "Download failed").tl}',
+          if (error is String && error.isNotEmpty) error,
+        ].join('\n');
+      } else if (log != null) {
+        icon = Icons.cloud_done_outlined;
+        tone = _webdavOkColor(context);
+        title = "Sync is working".tl;
+        detail =
+            '${_logTime(log)} · ${(upload ? "Upload successful" : "Download successful").tl}';
+      }
+    }
+    final surface = colors.surface;
+    final badge = Icon(icon, color: tone);
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
+        decoration: BoxDecoration(
+          color: Color.alphaBlend(tone.withValues(alpha: 0.09), surface),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: tone.withValues(alpha: 0.22)),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Color.alphaBlend(tone.withValues(alpha: 0.18), surface),
+              ),
+              child: _syncing ? _WebdavSpinner(child: badge) : badge,
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const SizedBox(height: 1),
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: colors.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    detail,
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      height: 1.5,
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                  if (showScan)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: FilledButton.icon(
+                        onPressed: isSaving ? null : _scanConfigQr,
+                        icon: const Icon(Icons.qr_code_scanner, size: 18),
+                        label: Text("Scan a QR code from another device".tl),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: colors.primaryContainer,
+                          foregroundColor: colors.onPrimaryContainer,
+                          minimumSize: const Size(0, 36),
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                          textStyle: Theme.of(context).textTheme.labelLarge
+                              ?.copyWith(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTransfers(BuildContext context) {
+    final locked =
+        _dirty || !_configured || isSaving || _syncing || _transfer != null;
+    final colors = context.colorScheme;
+    final uploading = _transfer == _WebdavTransfer.upload;
+    final downloading =
+        _transfer == _WebdavTransfer.download ||
+        _transfer == _WebdavTransfer.listing;
+    final hint = _dirty
+        ? "Save your changes before uploading or downloading"
+        : !_configured
+        ? "Save the server details before uploading or downloading"
+        : null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: _WebdavTransferTile(
+                icon: Icons.cloud_upload_outlined,
+                title: "Upload".tl,
+                subtitle: uploading ? "Uploading".tl : "This device → Cloud".tl,
+                busy: uploading,
+                onTap: locked ? null : _confirmUpload,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _WebdavTransferTile(
+                icon: Icons.cloud_download_outlined,
+                title: "Download".tl,
+                subtitle: downloading
+                    ? (_transfer == _WebdavTransfer.listing
+                          ? "Loading".tl
+                          : "Downloading".tl)
+                    : "Cloud → This device".tl,
+                busy: downloading,
+                onTap: locked ? null : _pickBackupToDownload,
+              ),
+            ),
+          ],
+        ),
+        if (hint != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 9, 4, 0),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Icon(
+                    Icons.info_outline,
+                    size: 16,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    hint.tl,
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.5,
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildDevices(BuildContext context, bool mobile) {
+    final colors = context.colorScheme;
+    Widget row(
+      IconData icon,
+      String title,
+      String subtitle,
+      VoidCallback? tap,
+    ) {
+      return Opacity(
+        opacity: tap == null ? 0.42 : 1,
+        child: ListTile(
+          enabled: tap != null,
+          onTap: tap,
+          minTileHeight: 60,
+          contentPadding: const EdgeInsets.fromLTRB(16, 4, 12, 4),
+          leading: Icon(icon, color: colors.onSurfaceVariant),
+          title: Text(
+            title.tl,
+            style: TextStyle(fontSize: 14, color: colors.onSurface),
+          ),
+          subtitle: Text(
+            subtitle.tl,
+            style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+          ),
+          trailing: Icon(
+            Icons.chevron_right,
+            size: 20,
+            color: colors.onSurfaceVariant,
+          ),
+        ),
+      );
+    }
+
+    return _WebdavGroup(
+      children: [
+        row(
+          Icons.qr_code_2,
+          "Share config as a QR code",
+          _filled
+              ? "Scan it on another device and enter the PIN to import"
+              : "Fill in the address, username and password first",
+          _filled ? _showConfigQr : null,
+        ),
+        if (mobile)
+          row(
+            Icons.qr_code_scanner,
+            "Scan to Import",
+            "Scan the config QR code shown on another device",
+            isSaving ? null : _scanConfigQr,
+          ),
+      ],
+    );
+  }
+
+  Widget _buildFooter(BuildContext context) {
+    final colors = context.colorScheme;
+    final resultColor = _testing
+        ? colors.onSurfaceVariant
+        : _testOk == true
+        ? _webdavOkColor(context)
+        : colors.error;
+    final canTest = _filled && !_testing;
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(16),
+    );
+    const padding = EdgeInsets.symmetric(horizontal: 16);
+    // Based on labelLarge: a bare style would drop the theme font family.
+    final textStyle = Theme.of(
+      context,
+    ).textTheme.labelLarge?.copyWith(fontSize: 14, fontWeight: FontWeight.w600);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colors.surface,
+        border: Border(
+          top: BorderSide(
+            color: colors.outlineVariant.withValues(alpha: 0.65),
+            width: 0.7,
+          ),
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_testing || _testOk != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(2, 0, 2, 10),
                 child: Row(
-                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.wifi_tethering, size: 18),
+                    if (_testing)
+                      _webdavProgress(16, resultColor)
+                    else
+                      Icon(
+                        _testOk! ? Icons.check_circle : Icons.error,
+                        size: 18,
+                        color: resultColor,
+                      ),
                     const SizedBox(width: 6),
-                    Flexible(
+                    Expanded(
                       child: Text(
-                        "Test Connection".tl,
-                        maxLines: 1,
+                        _testing ? "Connecting…".tl : _testMessage,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 13, color: resultColor),
                       ),
                     ),
                   ],
                 ),
               ),
-            ),
-            const SizedBox(height: 8),
-            SwitchListTile(
-              title: Text("${"Sync Local Comic Images".tl}（${"Experimental".tl}）"),
-              subtitle: Text(
-                "开启后将通过WebDAV同步漫画图片文件。注意：这会导致同步数据量显著增大且同步速度变慢。关闭时仅同步漫画记录，图包需在各设备手动下载或导入。".tl,
-                style: const TextStyle(fontSize: 12),
-              ),
-              value: syncLocalComicImages,
-              onChanged: (v) {
-                if (v) {
-                  showDialog(
-                    context: context,
-                    builder: (ctx) => ContentDialog(
-                      title: "Experimental Feature".tl,
-                      content: Text(
-                        "This feature is experimental. Syncing comic images may consume significant network bandwidth and storage space on your WebDAV server. Please ensure you have sufficient quota and a stable connection.".tl,
-                      ).paddingHorizontal(16).paddingVertical(8),
-                      actions: [
-                        Button.text(
-                          onPressed: () => Navigator.pop(ctx),
-                          child: Text("Cancel".tl),
-                        ),
-                        Button.filled(
-                          onPressed: () {
-                            Navigator.pop(ctx);
-                            setState(() => syncLocalComicImages = true);
-                            appdata.settings['syncLocalComicImages'] = true;
-                            appdata.saveData();
-                          },
-                          child: Text("Enable".tl),
-                        ),
-                      ],
-                    ),
-                  );
-                } else {
-                  setState(() => syncLocalComicImages = false);
-                  appdata.settings['syncLocalComicImages'] = false;
-                  appdata.saveData();
-                }
-              },
-            ),
-            const SizedBox(height: 16),
             Row(
-              mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Button.outlined(
-                  onPressed: () async {
-                    // Explicit "publish": the user tapped Upload, so this
-                    // device's data wins even if it trails the server (#86
-                    // guard is for automatic uploads only).
-                    var result = await DataSync().uploadData(force: true);
-                    if (result.error) {
-                      context.showMessage(message: result.errorMessage!);
-                    } else {
-                      context.showMessage(message: "Upload successful".tl);
-                    }
-                  },
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.cloud_upload_outlined, size: 18),
-                      const SizedBox(width: 6),
-                      Text("Upload".tl),
-                    ],
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: canTest ? _testConnection : null,
+                    icon: _testing
+                        ? _webdavProgress(16, colors.primary)
+                        : const Icon(Icons.wifi_tethering, size: 18),
+                    label: Text(
+                      "Test Connection".tl,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size.fromHeight(40),
+                      padding: padding,
+                      shape: shape,
+                      textStyle: textStyle,
+                      side: BorderSide(
+                        color: canTest || _testing
+                            ? colors.outlineVariant
+                            : colors.onSurface.withValues(alpha: 0.12),
+                      ),
+                    ),
                   ),
                 ),
-                const SizedBox(width: 16),
-                Button.outlined(
-                  onPressed: () => _showRemoteBackupList(context),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: FilledButton(
+                    onPressed: _dirty && !isSaving ? _saveConfig : null,
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size.fromHeight(40),
+                      padding: padding,
+                      shape: shape,
+                      textStyle: textStyle,
+                      disabledBackgroundColor: isSaving ? colors.primary : null,
+                    ),
+                    child: isSaving
+                        ? _webdavProgress(16, colors.onPrimary)
+                        : Text("Save".tl),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+Widget _webdavProgress(double size, Color color) => SizedBox.square(
+  dimension: size,
+  child: CircularProgressIndicator(strokeWidth: 2, color: color),
+);
+
+class _WebdavGroup extends StatelessWidget {
+  const _WebdavGroup({required this.children});
+
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colorScheme;
+    return Material(
+      color: colors.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: colors.outlineVariant.withValues(alpha: 0.65),
+          width: 0.7,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          for (var i = 0; i < children.length; i++) ...[
+            if (i > 0)
+              Divider(
+                height: 1,
+                thickness: 0.6,
+                indent: 16,
+                endIndent: 16,
+                color: colors.outlineVariant,
+              ),
+            children[i],
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Rotates [child] while shown; holds still when animations are disabled.
+class _WebdavSpinner extends StatefulWidget {
+  const _WebdavSpinner({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_WebdavSpinner> createState() => _WebdavSpinnerState();
+}
+
+class _WebdavSpinnerState extends State<_WebdavSpinner>
+    with SingleTickerProviderStateMixin {
+  late final _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1100),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _controller.stop();
+    } else if (!_controller.isAnimating) {
+      _controller.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      RotationTransition(turns: _controller, child: widget.child);
+}
+
+class _WebdavTransferTile extends StatelessWidget {
+  const _WebdavTransferTile({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.busy,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final bool busy;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colorScheme;
+    return Opacity(
+      opacity: onTap == null && !busy ? 0.42 : 1,
+      child: Material(
+        color: colors.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(
+            color: colors.outlineVariant.withValues(alpha: 0.65),
+            width: 0.7,
+          ),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            child: Row(
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: colors.primaryContainer,
+                  ),
+                  child: busy
+                      ? _webdavProgress(18, colors.onPrimaryContainer)
+                      : Icon(icon, size: 20, color: colors.onPrimaryContainer),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Icon(Icons.cloud_download_outlined, size: 18),
-                      const SizedBox(width: 6),
-                      Text("Download".tl),
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: colors.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        subtitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
                     ],
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 16),
-            Center(
-              child: Button.filled(
-                isLoading: isTesting,
-                onPressed: _saveConfig,
-                child: Text("Save".tl),
-              ),
-            ),
-          ],
-        ).paddingHorizontal(16),
+          ),
+        ),
       ),
     );
   }
@@ -1138,7 +1379,10 @@ class _WebdavSettingState extends State<_WebdavSetting> {
 /// Moved out because on shorter screens the dialog's growing content pushed
 /// the Save button off-screen behind a scroll region (#114 follow-up).
 class _WebdavSyncOptions extends StatefulWidget {
-  const _WebdavSyncOptions();
+  const _WebdavSyncOptions({this.showCommon = true, this.showAdvanced = true});
+
+  final bool showCommon;
+  final bool showAdvanced;
 
   @override
   State<_WebdavSyncOptions> createState() => _WebdavSyncOptionsState();
@@ -1158,9 +1402,25 @@ class _WebdavSyncOptionsState extends State<_WebdavSyncOptions> {
 
   bool syncLocalComics = true;
 
+  bool syncLocalComicImages = false;
+
   @override
   void initState() {
     super.initState();
+    _load();
+    // The connection pop-up's QR scan / Save rewrite these under this list.
+    appdata.settings.addListener(_onChanged);
+    DataSync().addListener(_onChanged);
+  }
+
+  @override
+  void dispose() {
+    appdata.settings.removeListener(_onChanged);
+    DataSync().removeListener(_onChanged);
+    super.dispose();
+  }
+
+  void _load() {
     // Reads through the legacy-webdavAutoSync migration in DataSync.syncMode.
     syncMode = DataSync().syncMode;
     backupRetention = sanitizedBackupRetention(
@@ -1168,21 +1428,43 @@ class _WebdavSyncOptionsState extends State<_WebdavSyncOptions> {
     );
     useProxy = appdata.settings['webdavUseProxy'] != false;
     syncLocalComics = appdata.settings['syncLocalComics'] != false;
+    syncLocalComicImages = appdata.settings['syncLocalComicImages'] == true;
+  }
+
+  void _onChanged() {
+    if (mounted) setState(_load);
+  }
+
+  String _skipSyncSummary() {
+    final selection = SyncSkipSelection.parse(
+      appdata.settings['disableSyncFields'] ?? '',
+    );
+    final names = [
+      for (final category in syncSkipCategories)
+        if (selection.isSelected(category))
+          category.label.tl
+        else if (selection.isPartial(category))
+          "@name (partial)".tlParams({"name": category.label.tl}),
+      if (selection.otherFields.isNotEmpty) "Other fields".tl,
+    ];
+    if (names.isEmpty) return "None".tl;
+    return names.join(App.locale.languageCode == 'zh' ? '、' : ', ');
   }
 
   String _syncModeLabel(WebdavSyncMode mode) => switch (mode) {
-        WebdavSyncMode.realtime => "Realtime".tl,
-        WebdavSyncMode.dataSaver => "Data Saver".tl,
-        WebdavSyncMode.manual => "Manual Only".tl,
-      };
+    WebdavSyncMode.realtime => "Realtime".tl,
+    WebdavSyncMode.dataSaver => "Data Saver".tl,
+    WebdavSyncMode.manual => "Manual Only".tl,
+  };
 
   String _syncModeDescription(WebdavSyncMode mode) => switch (mode) {
-        WebdavSyncMode.realtime => "Upload shortly after every change".tl,
-        WebdavSyncMode.dataSaver =>
-          "Batch changes; upload on app switch / resume, at most every 30 minutes"
-              .tl,
-        WebdavSyncMode.manual => "Upload only when triggered manually".tl,
-      };
+    WebdavSyncMode.realtime => "Upload after 15 seconds idle, or within 30 seconds while reading".tl,
+    WebdavSyncMode.dataSaver =>
+      App.isOhos
+          ? "Batch changes; upload on app resume or every 30 minutes while the app is active".tl
+          : "Batch changes; upload on app switch / resume, at most every 30 minutes".tl,
+    WebdavSyncMode.manual => "Upload only when triggered manually".tl,
+  };
 
   void onSyncModeChanged(WebdavSyncMode mode) {
     setState(() {
@@ -1215,72 +1497,247 @@ class _WebdavSyncOptionsState extends State<_WebdavSyncOptions> {
     });
   }
 
+  void onSyncLocalComicImagesChanged(bool value) {
+    if (!value) {
+      _setSyncLocalComicImages(false);
+      return;
+    }
+    showConfirmDialog(
+      context: context,
+      title: "Turn on this experimental feature?".tl,
+      content:
+          "Image packs are uploaded and downloaded with every sync. The first sync can take a long time and uses more data and cloud storage."
+              .tl,
+      confirmText: "Turn on",
+      icon: Icons.science_outlined,
+      onConfirm: () => _setSyncLocalComicImages(true),
+    );
+  }
+
+  void _setSyncLocalComicImages(bool value) {
+    appdata.settings['syncLocalComicImages'] = value;
+    appdata.saveData();
+    if (mounted) setState(() => syncLocalComicImages = value);
+  }
+
   @override
   Widget build(BuildContext context) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        ListTile(
-          title: Text("Sync Mode".tl),
-          subtitle: Text(
-            _syncModeDescription(syncMode),
-            style: const TextStyle(fontSize: 12),
+        if (widget.showCommon)
+          ListTile(
+            title: Text("Sync Mode".tl),
+            subtitle: Text(
+              _syncModeDescription(syncMode),
+              style: const TextStyle(fontSize: 12),
+            ),
+            trailing: Select(
+              current: _syncModeLabel(syncMode),
+              values: WebdavSyncMode.values.map(_syncModeLabel).toList(),
+              minWidth: 84,
+              onTap: (index) => onSyncModeChanged(WebdavSyncMode.values[index]),
+            ),
           ),
-          trailing: Select(
-            current: _syncModeLabel(syncMode),
-            values: WebdavSyncMode.values.map(_syncModeLabel).toList(),
-            minWidth: 84,
-            onTap: (index) => onSyncModeChanged(WebdavSyncMode.values[index]),
-          ),
-        ),
-        ListTile(
-          title: Text("Backups to keep per platform".tl),
-          subtitle: Text(
-            "Older backups on the server are removed after each upload".tl,
-            style: const TextStyle(fontSize: 12),
-          ),
-          trailing: Select(
-            current: backupRetention.toString(),
-            values: [
-              // A synced value outside the offered list stays selectable
-              // instead of rendering an empty selector.
-              if (!_retentionChoices.contains(backupRetention))
-                backupRetention.toString(),
-              ..._retentionChoices.map((e) => e.toString()),
-            ],
-            minWidth: 64,
-            onTap: (index) {
-              var values = [
+        if (widget.showCommon)
+          ListTile(
+            title: Text("Backups to keep per platform".tl),
+            subtitle: Text(
+              "Older backups on the server are removed after each upload".tl,
+              style: const TextStyle(fontSize: 12),
+            ),
+            trailing: Select(
+              current: backupRetention.toString(),
+              values: [
+                // A synced value outside the offered list stays selectable
+                // instead of rendering an empty selector.
                 if (!_retentionChoices.contains(backupRetention))
-                  backupRetention,
-                ..._retentionChoices,
-              ];
-              onBackupRetentionChanged(values[index]);
-            },
+                  backupRetention.toString(),
+                ..._retentionChoices.map((e) => e.toString()),
+              ],
+              minWidth: 64,
+              onTap: (index) {
+                var values = [
+                  if (!_retentionChoices.contains(backupRetention))
+                    backupRetention,
+                  ..._retentionChoices,
+                ];
+                onBackupRetentionChanged(values[index]);
+              },
+            ),
+          ),
+        if (widget.showAdvanced)
+          ListTile(
+            title: Text("Sync Local Comics".tl),
+            subtitle: Text(
+              "Include this device's local comic library in sync. Turn off to read or download comics online instead of receiving the whole library from other devices."
+                  .tl,
+              style: const TextStyle(fontSize: 12),
+            ),
+            trailing: Switch(
+              value: syncLocalComics,
+              onChanged: onSyncLocalComicsChanged,
+            ),
+          ),
+        if (widget.showAdvanced)
+          ListTile(
+            // DataSync skips image packs unless the local-comic manifest syncs.
+            enabled: syncLocalComics,
+            title: Row(
+              children: [
+                Flexible(child: Text("Sync Local Comic Images".tl)),
+                const SizedBox(width: 8),
+                Opacity(
+                  opacity: syncLocalComics ? 1 : 0.38,
+                  child: const _ExperimentalBadge(),
+                ),
+              ],
+            ),
+            subtitle: Text(
+              [
+                "Image files are uploaded too, which means more data and slower sync. When off, only records sync and image packs must be downloaded or imported on each device."
+                    .tl,
+                if (!syncLocalComics) "Turn on Sync Local Comics first.".tl,
+              ].join('\n'),
+              style: const TextStyle(fontSize: 12),
+            ),
+            trailing: Switch(
+              value: syncLocalComicImages,
+              onChanged: syncLocalComics ? onSyncLocalComicImagesChanged : null,
+            ),
+          ),
+        if (widget.showAdvanced)
+          ListTile(
+            title: Text("Skip Sync Items".tl),
+            subtitle: Text(
+              _skipSyncSummary(),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12),
+            ),
+            trailing: const Icon(Icons.arrow_right),
+            onTap: () =>
+                showPopUpWidget(App.rootContext, const _SkipSyncPage()),
+          ),
+        if (widget.showAdvanced)
+          ListTile(
+            title: Text("Use Proxy for Sync".tl),
+            subtitle: Text(
+              "Route WebDAV sync through the app proxy. Turn off if an unstable proxy makes sync fail."
+                  .tl,
+              style: const TextStyle(fontSize: 12),
+            ),
+            trailing: Switch(value: useProxy, onChanged: onUseProxyChanged),
+          ),
+      ],
+    );
+  }
+}
+
+class _ExperimentalBadge extends StatelessWidget {
+  const _ExperimentalBadge();
+
+  @override
+  Widget build(BuildContext context) {
+    final color = context.isDarkMode
+        ? const Color(0xfff0be6c)
+        : const Color(0xff8a5a00);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
+        child: Text(
+          "Experimental".tl,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            height: 1.5,
+            color: color,
           ),
         ),
-        ListTile(
-          title: Text("Sync Local Comics".tl),
-          subtitle: Text(
-            "Include this device's local comic library in sync. Turn off to read or download comics online instead of receiving the whole library from other devices."
-                .tl,
-            style: const TextStyle(fontSize: 12),
-          ),
-          trailing: Switch(
-            value: syncLocalComics,
-            onChanged: onSyncLocalComicsChanged,
-          ),
-        ),
-        ListTile(
-          title: Text("Use Proxy for Sync".tl),
-          subtitle: Text(
-            "Route WebDAV sync through the app proxy. Turn off if an unstable proxy makes sync fail."
-                .tl,
-            style: const TextStyle(fontSize: 12),
-          ),
-          trailing: Switch(value: useProxy, onChanged: onUseProxyChanged),
+      ),
+    );
+  }
+}
+
+/// Picks the setting groups this device keeps out of WebDAV sync. Every toggle
+/// persists at once; the list is device-local, so nothing is uploaded for it.
+class _SkipSyncPage extends StatefulWidget {
+  const _SkipSyncPage();
+
+  @override
+  State<_SkipSyncPage> createState() => _SkipSyncPageState();
+}
+
+class _SkipSyncPageState extends State<_SkipSyncPage> {
+  var selection = SyncSkipSelection.parse(
+    appdata.settings['disableSyncFields'] ?? '',
+  );
+
+  void _update(SyncSkipSelection next) {
+    setState(() => selection = next);
+    appdata.settings['disableSyncFields'] = next.serialize();
+    appdata.saveData(false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final allSelected = syncSkipCategories.every(selection.isSelected);
+    final otherFields = selection.otherFields;
+    return PopUpWidgetScaffold(
+      title: "Skip Sync Items".tl,
+      tailing: [
+        TextButton(
+          onPressed: () => _update(selection.withAll(!allSelected)),
+          child: Text(allSelected ? "Deselect All".tl : "Select All".tl),
         ),
       ],
+      body: ListView(
+        children: [
+          Text(
+            "Checked items stay on this device only: they aren't uploaded, and other devices won't overwrite them. Reading history, favorites and other comic data always sync."
+                .tl,
+            style: TextStyle(fontSize: 13, color: context.colorScheme.outline),
+          ).paddingHorizontal(16).paddingBottom(8),
+          for (final category in syncSkipCategories)
+            CheckboxListTile(
+              controlAffinity: ListTileControlAffinity.leading,
+              tristate: true,
+              value: selection.isSelected(category)
+                  ? true
+                  : selection.isPartial(category)
+                  ? null
+                  : false,
+              title: Text(category.label.tl),
+              subtitle: Text(
+                category.description.tl,
+                style: const TextStyle(fontSize: 12),
+              ),
+              // A partial group completes on tap instead of clearing.
+              onChanged: (_) => _update(
+                selection.withCategory(
+                  category,
+                  !selection.isSelected(category),
+                ),
+              ),
+            ),
+          if (otherFields.isNotEmpty)
+            ListTile(
+              title: Text("Other fields".tl),
+              subtitle: Text(
+                otherFields.join(', '),
+                style: const TextStyle(fontSize: 12),
+              ),
+              trailing: TextButton(
+                onPressed: () => _update(selection.withoutOtherFields()),
+                child: Text("Clear".tl),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -1295,6 +1752,7 @@ class _RemoteBackupListDialog extends StatelessWidget {
       'win' => 'Windows',
       'ios' => 'iOS',
       'android' => 'Android',
+      'ohos' => 'HarmonyOS',
       'macos' => 'macOS',
       'linux' => 'Linux',
       'web' => 'Web',

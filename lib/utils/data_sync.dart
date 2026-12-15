@@ -5,14 +5,19 @@ import 'package:flutter/widgets.dart' show WidgetsBinding, WidgetsBindingObserve
 import 'package:venera/components/components.dart';
 import 'package:venera/components/window_frame.dart';
 import 'package:venera/foundation/app.dart';
+import 'package:venera/foundation/follow_update_scope.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/background_keepalive.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
+import 'package:venera/foundation/comic_collection_store.dart';
+import 'package:venera/foundation/comic_cover_store.dart';
 import 'package:venera/foundation/data_sync_tasks.dart';
 import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/read_later.dart';
 import 'package:venera/foundation/log.dart';
+import 'package:venera/foundation/session_guard.dart';
+import 'package:venera/foundation/onboarding.dart';
 import 'package:venera/foundation/res.dart';
 import 'package:venera/network/app_dio_io.dart';
 import 'package:venera/foundation/local.dart';
@@ -20,8 +25,10 @@ import 'package:venera/foundation/sqlite_connection.dart';
 import 'package:venera/init.dart' show deferredInitCompleter;
 import 'package:venera/utils/data.dart';
 import 'package:venera/utils/sync_protocol.dart';
+import 'package:venera/utils/sync_skip.dart' show translationResultsField;
 import 'package:venera/utils/venera_comics.dart';
 import 'package:venera/utils/webdav_upload.dart';
+import 'package:venera/utils/webdav_covers.dart';
 import 'package:webdav_client/webdav_client.dart' hide File;
 import 'package:venera/utils/translations.dart';
 
@@ -34,6 +41,7 @@ export 'package:venera/utils/sync_protocol.dart';
 
 class DataSync with ChangeNotifier, WidgetsBindingObserver {
   DataSync._() {
+    if (App.isBackgroundTask) return;
     // Downloads run in EVERY sync tier (the probe is a cheap readDir and only
     // pulls when the server genuinely holds newer data); the per-device
     // [syncMode] governs upload automation only.
@@ -54,22 +62,20 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     if (App.isDesktop) {
       Future.delayed(const Duration(seconds: 1), () {
-        var controller = WindowFrame.of(App.rootContext);
+        final context = App.rootNavigatorKey.currentContext;
+        if (context == null) return;
+        final controller = WindowFrame.of(context);
         controller.addCloseListener(_handleWindowClose);
       });
     }
   }
 
-  /// Data-saver settle points (#114). `paused` fires on Android for both
-  /// app-switch and screen-off — the natural "session ended" moments — and
-  /// the upload rides the existing sync keep-alive foreground service, so
-  /// backgrounding doesn't freeze it mid-PUT. iOS gets NO paused settle: its
-  /// ~30s background budget can't reliably carry a request bounded by the
-  /// 120s timeout, so a half-finished PUT would only waste the user's data —
-  /// there the account settles on resume/startup instead.
+  /// Android and HarmonyOS settle pending changes when the app is backgrounded,
+  /// while their transfer services can still finish the upload. On iOS a PUT can
+  /// outlast the background budget, so pending changes settle on resume or startup.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused && App.isAndroid) {
+    if (state == AppLifecycleState.paused && (App.isAndroid || App.isOhos)) {
       settlePendingChanges();
     } else if (state == AppLifecycleState.resumed) {
       settlePendingChanges();
@@ -103,6 +109,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
       );
       return;
     }
+    if (_automaticTasksBlocked) return;
     var result = await downloadData();
     // Startup settle (#114): pay an account the previous run left open (a
     // killed process, or an iOS session that never got a background settle).
@@ -114,6 +121,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
   }
 
   static String _platformTag() {
+    if (App.isOhos) return 'ohos';
     if (Platform.isIOS) return 'ios';
     if (Platform.isAndroid) return 'android';
     if (Platform.isWindows) return 'win';
@@ -158,6 +166,15 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
     if (logs.length > _maxSyncLogs) logs = logs.sublist(0, _maxSyncLogs);
     appdata.implicitData[_syncLogKey] = logs;
     appdata.writeImplicitData();
+  }
+
+  Res<bool> _backupFailure(DataSyncTaskType action, Object error, {String? taskId, String? fileName}) {
+    final detail = error is BackupDatabaseException ? error : null;
+    final message = detail?.localizedMessage ?? error.toString();
+    _lastError = message;
+    _addSyncLog(action.name, fileName, false, message);
+    if (taskId != null) DataSyncTaskManager.instance.failTask(taskId, message);
+    return Res(null, errorMessage: message, subData: detail);
   }
 
   List<Map<String, dynamic>> get syncLogs {
@@ -220,24 +237,27 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
             : null,
       );
 
-  void setSyncMode(WebdavSyncMode mode) {
+  Future<void> setSyncMode(WebdavSyncMode mode, {bool settle = true}) {
+    _pendingAutoUpload?.cancel();
+    _pendingAutoUpload = null;
+    _pendingSettleTimer?.cancel();
+    _pendingSettleTimer = null;
     appdata.implicitData[_syncModeKey] = mode.name;
     // Keep the legacy boolean coherent: QR config payloads and downgraded
     // installs still read it.
     appdata.implicitData['webdavAutoSync'] = mode != WebdavSyncMode.manual;
-    appdata.writeImplicitData();
-    if (mode != WebdavSyncMode.dataSaver) {
-      _pendingSettleTimer?.cancel();
-      _pendingSettleTimer = null;
-    }
+    final saved = appdata.writeImplicitData();
     // Entering an automatic tier with an open account settles it now — this
     // also covers dataSaver→realtime, where no timer would ever fire again.
-    settlePendingChanges();
+    if (settle) {
+      settlePendingChanges();
+    }
     notifyListeners();
+    return saved;
   }
 
   /// True when local changes exist that no successful upload has covered yet.
-  /// Maintained by the dataSaver/manual tiers (realtime uploads immediately);
+  /// Maintained by every tier, including batched realtime uploads;
   /// drives the home sync button's badge and every settle decision. Persisted
   /// so a killed process still owes — and pays — its account on next launch.
   bool get hasPendingChanges =>
@@ -245,7 +265,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
 
   void _markPendingChanges() {
     _pendingChangesEpoch++;
-    if (syncMode == WebdavSyncMode.dataSaver) {
+    if (syncMode != WebdavSyncMode.manual) {
       _armPendingSettleTimer();
     }
     if (hasPendingChanges) return; // already persisted; skip the IO churn
@@ -258,7 +278,11 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
     // ??= — the clock runs from the FIRST unsynced change. Later changes must
     // not extend it, or continuous reading would defer the settle forever and
     // void the "at most N minutes stale" guarantee.
-    _pendingSettleTimer ??= Timer(_dataSaverMaxPendingAge, () {
+    if (App.isBackgroundTask || syncMode == WebdavSyncMode.manual) return;
+    final maxAge = syncMode == WebdavSyncMode.realtime
+        ? const Duration(seconds: 30)
+        : _dataSaverMaxPendingAge;
+    _pendingSettleTimer ??= Timer(maxAge, () {
       _pendingSettleTimer = null;
       settlePendingChanges();
     });
@@ -304,7 +328,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
     }
   }
 
-  /// Uploads the pending account if one is open. The data-saver settle
+  /// Uploads the pending account if one is open. Automatic settle
   /// points all funnel here: background/screen-off (Android), resume,
   /// startup, the [_dataSaverMaxPendingAge] cap, desktop window close and
   /// the post-catch-up-download hook. No-op when clean, unconfigured, in
@@ -312,6 +336,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
   /// before the initial sync completed, or while an upload is already in
   /// flight (it carries the account).
   Future<void> settlePendingChanges() async {
+    if (_automaticTasksBlocked) return;
     if (syncMode == WebdavSyncMode.manual) return;
     if (!hasPendingChanges) return;
     if (!isConfigured) return;
@@ -322,7 +347,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
     // Failed, or superseded by changes that landed mid-upload: re-arm so a
     // quiet session still retries within the staleness bound instead of
     // waiting for the next change or lifecycle event.
-    if (hasPendingChanges && syncMode == WebdavSyncMode.dataSaver) {
+    if (hasPendingChanges && syncMode != WebdavSyncMode.manual) {
       _armPendingSettleTimer();
     }
   }
@@ -334,27 +359,44 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
   /// import, headless CLI) do not come through here — they call
   /// [uploadData] with `force: true` directly.
   void requestAutoUpload() {
+    if (_automaticTasksBlocked) return;
     if (!isConfigured) return;
     if (_isApplyingBackup) return;
+    if (App.isBackgroundTask) {
+      if (!hasPendingChanges) {
+        appdata.implicitData[_pendingChangesKey] = true;
+        appdata.writeImplicitData();
+      }
+      return;
+    }
+    _markPendingChanges();
     switch (syncMode) {
       case WebdavSyncMode.realtime:
         _pendingAutoUpload?.cancel();
-        _pendingAutoUpload = Timer(const Duration(seconds: 2), () {
+        // Allow short reading pauses without publishing a whole backup.
+        // The independent 30s timer bounds continuous changes.
+        _pendingAutoUpload = Timer(const Duration(seconds: 15), () {
           _pendingAutoUpload = null;
-          if (_isApplyingBackup) return;
-          uploadData();
+          settlePendingChanges();
         });
       case WebdavSyncMode.dataSaver:
       case WebdavSyncMode.manual:
         // Deferred tiers keep an account instead of a network round-trip:
         // dataSaver settles it at the session boundaries, manual only via
         // the sync button (the flag still drives its badge).
-        _markPendingChanges();
+        break;
     }
   }
 
   void onDataChanged() {
     requestAutoUpload();
+  }
+
+  /// Stored translations changed on this device. Translation writes don't
+  /// notify per page (a chapter would upload once per page group), so callers
+  /// report finished work here instead.
+  void onTranslationsChanged() {
+    if (_syncTranslations()) requestAutoUpload();
   }
 
   bool _handleWindowClose() {
@@ -363,12 +405,14 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
       _pendingAutoUpload?.cancel();
       _pendingAutoUpload = null;
     }
-    // Data-saver keeps its account open for the whole session, and desktop
+    // Automatic tiers can have pending data at exit, and desktop
     // has no `paused` lifecycle moment — the window close IS its settle
     // point. Manual mode is deliberately absent: the user opted out of every
     // automatic upload.
     var hasOpenAccount =
-        syncMode == WebdavSyncMode.dataSaver && hasPendingChanges;
+        syncMode != WebdavSyncMode.manual &&
+        hasPendingChanges &&
+        !SessionGuard.safeMode;
     if (hasPendingDebounce || hasOpenAccount) {
       // Flush the pending change before exit. Deliberately NOT forced: if this
       // device is behind the server, uploading would overwrite newer remote
@@ -391,7 +435,10 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
     showLoadingDialog(
       App.rootContext,
       cancelButtonText: "Shut Down".tl,
-      onCancel: () => exit(0),
+      onCancel: () {
+        SessionGuard.markCleanExit();
+        exit(0);
+      },
       barrierDismissible: false,
       message: "Syncing Data".tl,
     );
@@ -401,6 +448,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         _isSyncingImages) {
       await Future.delayed(const Duration(milliseconds: 50));
     }
+    SessionGuard.markCleanExit();
     exit(0);
   }
 
@@ -408,17 +456,44 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
 
   factory DataSync() => instance ?? (instance = DataSync._());
 
-  bool _isDownloading = false;
+  // The three flags double as steps in the run record: an interrupted sync is
+  // the first thing to rule in or out when a run ends abnormally.
+  static void _note(String activity, bool running) =>
+      running ? SessionGuard.begin(activity) : SessionGuard.end(activity);
+
+  bool _downloading = false;
+
+  bool get _isDownloading => _downloading;
+
+  set _isDownloading(bool value) {
+    if (value != _downloading) _note('sync.download', value);
+    _downloading = value;
+  }
 
   bool get isDownloading => _isDownloading;
 
-  bool _isUploading = false;
+  bool _uploading = false;
+
+  bool get _isUploading => _uploading;
+
+  set _isUploading(bool value) {
+    if (value != _uploading) _note('sync.upload', value);
+    _uploading = value;
+  }
 
   bool get isUploading => _isUploading;
 
   bool _haveWaitingTask = false;
 
-  bool _isSyncingImages = false;
+  bool _syncingImages = false;
+
+  bool get _isSyncingImages => _syncingImages;
+
+  set _isSyncingImages(bool value) {
+    if (value != _syncingImages) _note('sync.images', value);
+    _syncingImages = value;
+  }
+
   bool get isSyncingImages => _isSyncingImages;
 
   /// True while a downloaded/imported backup is being applied to the local
@@ -518,18 +593,34 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
     return false;
   }
 
+  bool get initialRestoreDeferred =>
+      appdata.implicitData['webdavSetupRestorePending'] == true;
+
+  /// Nothing syncs by itself before onboarding is done, while the first
+  /// restore is put off, or in safe mode. Explicit syncs are unaffected.
+  bool get _automaticTasksBlocked =>
+      OnboardingStore.instance.blocksAutomaticTasks ||
+      initialRestoreDeferred ||
+      SessionGuard.safeMode;
+
   bool _hasCompletedInitialSync() {
-    if (appdata.implicitData['hasCompletedInitialSync'] == true) return true;
-    if (_dataVersion() > 0) {
-      _markInitialSyncCompleted();
-      return true;
-    }
-    return false;
+    if (initialRestoreDeferred) return false;
+    return appdata.implicitData['hasCompletedInitialSync'] == true ||
+        _dataVersion() > 0;
   }
 
-  void _markInitialSyncCompleted() {
+  Future<void> _markInitialSyncCompleted() async {
+    final pending = initialRestoreDeferred;
+    final completed = appdata.implicitData['hasCompletedInitialSync'];
+    appdata.implicitData.remove('webdavSetupRestorePending');
     appdata.implicitData['hasCompletedInitialSync'] = true;
-    appdata.writeImplicitData();
+    try {
+      await appdata.writeImplicitData();
+    } catch (_) {
+      if (pending) appdata.implicitData['webdavSetupRestorePending'] = true;
+      appdata.implicitData['hasCompletedInitialSync'] = completed;
+      rethrow;
+    }
   }
 
   bool _isFavoriteDbValid() {
@@ -541,11 +632,14 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
     return true;
   }
 
+  /// Guards against uploading a favorites database that lost its content:
+  /// with follow-updates configured, every followed folder being missing or
+  /// empty means this device has nothing worth publishing.
   bool _isFollowFolderEmpty() {
-    var followFolder = appdata.settings['followUpdatesFolder'];
-    if (followFolder is! String || followFolder.isEmpty) {
+    if (!FollowUpdateScope.isConfigured) {
       return false;
     }
+    var wanted = FollowUpdateScope.selected;
     var favDbPath = FilePath.join(App.dataPath, 'local_favorite.db');
     if (!File(favDbPath).existsSync()) return true;
     try {
@@ -554,13 +648,22 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         var tables = db
             .select("SELECT name FROM sqlite_master WHERE type='table'")
             .map((r) => r['name'] as String)
+            .where((name) => name != 'folder_order' && name != 'folder_sync')
             .toList();
-        if (!tables.contains(followFolder)) return true;
-        var escaped = followFolder.replaceAll('"', '""');
-        var count = db.select(
-          'SELECT COUNT(*) as c FROM "$escaped"',
-        ).first['c'] as int;
-        return count == 0;
+        // "All folders" names no folder of its own, so the whole favorites set
+        // is what has to be non-empty.
+        var targets = FollowUpdateScope.allFolders
+            ? tables
+            : tables.where(wanted.contains).toList();
+        if (targets.isEmpty) return true;
+        for (var folder in targets) {
+          var escaped = folder.replaceAll('"', '""');
+          var count = db.select(
+            'SELECT COUNT(*) as c FROM "$escaped"',
+          ).first['c'] as int;
+          if (count > 0) return false;
+        }
+        return true;
       } finally {
         db.dispose();
       }
@@ -576,6 +679,15 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
   void _refreshSyncKeepAlive(String status) {
     BackgroundKeepAlive.instance.update(BackgroundKeepAlive.tagSync, status);
   }
+
+  Future<T> _runSyncTransfer<T>(
+    String status,
+    Future<T> Function(void Function(int, int) onProgress) transfer,
+  ) => BackgroundKeepAlive.instance.runTransfer(
+    status,
+    transfer,
+    quiet: syncMode == WebdavSyncMode.realtime,
+  );
 
   /// 仅当再无任何同步活动（上传/下载/图片同步/排队等待）时，移除共享的同步保活通知。
   /// 各操作在 finally 里把自身标志清零后调用，最后一个收尾者才真正撤销，避免把仍在跑的
@@ -606,6 +718,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
     bool force = false,
     bool allowCatchUpDownload = true,
   }) async {
+    if (force) BackgroundKeepAlive.instance.allowTransferBackground();
     // No usable WebDAV config → nothing to sync. saveData() funnels every
     // settings/search-history change through here (plus comic-source saves,
     // imports, ...), so without bailing out up front an empty or malformed
@@ -626,6 +739,8 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
 
     _pendingAutoUpload?.cancel();
     _pendingAutoUpload = null;
+    _pendingSettleTimer?.cancel();
+    _pendingSettleTimer = null;
     if (_haveWaitingTask) return const Res(true);
     // Waits for image sync too: exportAppData snapshots local.db while image
     // sync may be importing packs into it. Image sync yields between comics
@@ -646,7 +761,8 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
     try {
       taskManager.updateTask(task.id, currentPhase: 'Validating', progress: 0.0);
 
-      if (!_hasCompletedInitialSync()) {
+      // Explicit publishing of restored local data may replace a deferred pull.
+      if (!_hasCompletedInitialSync() && !(force && _dataVersion() > 0)) {
         _lastError = 'Please complete initial sync download first';
         _addSyncLog('upload', null, false, 'Blocked: initial sync not completed');
         taskManager.failTask(task.id, 'Initial sync not completed');
@@ -691,8 +807,8 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         // or one that just imported a foreign archive whose dataVersion is
         // unrelated and lower) upload a backup other devices treated as "older"
         // and never auto-pulled (#80).
-        var files = await client.readDir('/');
-        files = files.where((e) => e.name!.endsWith('.venera')).toList();
+        final listing = await client.readDir('/');
+        final files = listing.where((e) => e.name?.endsWith('.venera') == true).toList();
         final remoteMax = maxBackupVersion(files.map((e) => e.name));
 
         // Fall-behind guard (auto uploads only). If the server already holds a
@@ -757,9 +873,25 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         // snapshot may be marked as settled. Anything landing between here
         // and completion bumps the epoch and keeps the account open (#114).
         final pendingEpochAtExport = _pendingChangesEpoch;
+        final latest = _latestBackup(files, (e) => e.name)?.name;
+        final syncCovers = !appdata.isSyncSkipped(ComicCoverStore.settingsKey);
+        final coverSync = WebdavCovers(client);
+        if (syncCovers && latest != null) await _restorePendingCovers(coverSync, latest);
+        final covers = syncCovers ? await ComicCoverStore.forExport() : WebdavCovers.emptyChoices;
+        final coverDirectoryExists = listing.any((e) => e.name == 'venera-covers');
+        final coverToken = syncCovers
+            ? await coverSync.publish(covers, latest,
+                directoryExists: coverDirectoryExists)
+            : await coverSync.inheritForUpload(latest, directoryExists: coverDirectoryExists);
         data = await exportAppData(
           sync: true,
+          includeCoverFiles: false,
+          customCovers: {
+            ...covers,
+            if (!syncCovers) ComicCoverStore.inheritedWebdavKey: coverToken,
+          },
           includeLocalComics: _syncLocalComics(),
+          includeTranslations: _syncTranslations(),
         );
 
         final fileSize = await data.length();
@@ -768,7 +900,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         var filename = time;
         filename += '-';
         filename += nextVersion.toString();
-        filename += '.${_platformTag()}.venera';
+        filename += '.${_platformTag()}.$coverToken.venera';
 
         taskManager.updateTask(
           task.id,
@@ -808,12 +940,17 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         _setPendingPublish(filename, fileSize);
         try {
           final remotePath = serverAbsoluteWebdavPath(filename);
-          final usedBufferedFallback = await uploadWithWebdav404Fallback(
-            streamUpload: () => client.writeFromFile(data!.path, remotePath),
-            // Some WebDAV providers return 404 for streamed PUTs while the
-            // same authenticated root accepts the former byte upload (#214).
-            bufferedUpload: () async =>
-                client.write(remotePath, await data!.readAsBytes()),
+          final usedBufferedFallback = await _runSyncTransfer(
+            formatTaskStatus(title: 'Uploading data'.tl, detail: filename),
+            (progress) => uploadWithWebdav404Fallback(
+              streamUpload: () => writeFileStreamed(
+                client, data!, remotePath, onProgress: progress,
+              ),
+              // Some providers only accept the former buffered PUT (#214).
+              bufferedUpload: () async => client.write(
+                remotePath, await data!.readAsBytes(), onProgress: progress,
+              ),
+            ),
           );
           if (usedBufferedFallback) {
             Log.warning(
@@ -839,6 +976,8 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         // The backup is on the server — only now adopt the version locally.
         appdata.settings['dataVersion'] = nextVersion;
         await appdata.saveData(false);
+        if (!syncCovers) await _setCoversPending(true);
+        if (initialRestoreDeferred) await _markInitialSyncCompleted();
         _clearPendingPublish();
         // The published snapshot covers every change up to the export —
         // settle the deferred-tier account (no-op unless it was open and
@@ -853,6 +992,10 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         // (which pruned by lowest version fleet-wide and could starve an
         // inactive platform of its only backups). The count is the synced
         // 'webdavBackupRetention' setting, sanitized (#114).
+        final inheritedBackups = {
+          for (final name in [...files.map((e) => e.name), filename])
+            WebdavCovers.legacyBackup(WebdavCovers.tokenOf(name)),
+        };
         for (final stale in backupsBeyondPlatformRetention(
           fileNames: files.map((e) => e.name),
           newFileName: filename,
@@ -860,6 +1003,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
             appdata.settings['webdavBackupRetention'],
           ),
         )) {
+          if (inheritedBackups.contains(stale)) continue;
           try {
             await client.remove(stale);
           } catch (e) {
@@ -877,21 +1021,20 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         // dataVersion is only adopted AFTER a successful publish, so a failure
         // here needs no version rollback — the local claim never moved.
         Log.error("Upload Data", e, s);
-        _lastError = e.toString();
-        _addSyncLog('upload', null, false, e.toString());
-        taskManager.failTask(task.id, e.toString());
-        return Res.error(e.toString());
+        return _backupFailure(DataSyncTaskType.upload, e, taskId: task.id);
       } finally {
         data?.deleteIgnoreError();
       }
     } finally {
       _isUploading = false;
+      if (hasPendingChanges) _armPendingSettleTimer();
       _maybeStopSyncKeepAlive();
       notifyListeners();
     }
   }
 
-  Future<Res<bool>> downloadData() async {
+  /// Explicit restores may select an older snapshot without publishing it.
+  Future<Res<bool>> downloadData({bool userRestore = false}) async {
     // Never apply a backup while heavy init is still bringing up the very
     // stores importAppData restores into — that race was the iOS startup
     // crash loop back when the import swapped files under live handles. The
@@ -980,7 +1123,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
           // blocked every upload ("complete initial sync first"), which meant
           // the server stayed empty forever. An empty server IS a completed
           // initial sync: this device holds the fleet's only data.
-          _markInitialSyncCompleted();
+          await _markInitialSyncCompleted();
           Log.info("Data Sync", 'No backups on server; initial sync complete');
           taskManager.completeTask(task.id);
           return const Res(true);
@@ -1009,7 +1152,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
             }
             _clearPendingPublish();
             if (!_hasCompletedInitialSync()) {
-              _markInitialSyncCompleted();
+              await _markInitialSyncCompleted();
             }
             Log.info(
               "Data Sync",
@@ -1024,10 +1167,13 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         }
         var remoteVersion = _versionOfFileName(file.name!);
         var currentVersion = _dataVersion();
-        if (remoteVersion <= currentVersion) {
+        if (!userRestore && remoteVersion <= currentVersion) {
+          if (!appdata.isSyncSkipped(ComicCoverStore.settingsKey)) {
+            await _restorePendingCovers(WebdavCovers(client), file.name!);
+          }
           Log.info("Data Sync", 'No new data to download');
           if (!_hasCompletedInitialSync()) {
-            _markInitialSyncCompleted();
+            await _markInitialSyncCompleted();
           }
           taskManager.completeTask(task.id, fileName: file.name);
           return const Res(true);
@@ -1049,7 +1195,12 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         Log.info("Data Sync", "Downloading data from WebDAV server");
         var localFile = File(FilePath.join(App.cachePath, file.name!));
         try {
-          await client.read2File(file.name!, localFile.path);
+          await _runSyncTransfer(
+            formatTaskStatus(title: 'Downloading data'.tl, detail: file.name),
+            (progress) => client.read2File(
+              file.name!, localFile.path, onProgress: progress,
+            ),
+          );
 
           taskManager.updateTask(task.id, currentPhase: 'Applying', progress: 0.6);
 
@@ -1072,26 +1223,32 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
           // label equals ours, the internal gate returns, and the whole import
           // is skipped: the download logs success yet history/favorites/follow
           // marks never apply. Trusting the filename gate fixes it.
+          final syncCovers = !appdata.isSyncSkipped(ComicCoverStore.settingsKey);
           await applyBackup(
             () => importAppData(
               localFile,
               checkVersion: false,
-              restoreLocalComics: _syncLocalComics(),
+              restoreCustomCovers: syncCovers,
+              loadCustomCovers: (embedded) => WebdavCovers(client).restore(file.name!, embedded),
+              restoreLocalComics: userRestore || _syncLocalComics(),
+              mergeTranslations: userRestore || _syncTranslations(),
+              userRestore: userRestore,
             ),
           );
-          if (!_hasCompletedInitialSync()) {
-            _markInitialSyncCompleted();
-          }
-          _addSyncLog('download', file.name, true, null);
-          taskManager.completeTask(task.id, fileName: file.name);
+          await _setCoversPending(!syncCovers);
           // Align the local version with the backup we just imported. Without
           // this, the downloading device keeps its old (lower) dataVersion and
           // can later be treated as "newer" than the remote, reversing the sync
           // direction and overwriting good data with the stale local copy.
-          if (remoteVersion > _dataVersion()) {
+          if (userRestore || remoteVersion > _dataVersion()) {
             appdata.settings['dataVersion'] = remoteVersion;
             await appdata.saveData(false);
           }
+          if (!_hasCompletedInitialSync()) {
+            await _markInitialSyncCompleted();
+          }
+          _addSyncLog('download', file.name, true, null);
+          taskManager.completeTask(task.id, fileName: file.name);
 
           // The backup replaced settings in place; rebuild the UI so imported
           // appearance changes (e.g. a non-default theme color) take effect now
@@ -1107,10 +1264,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         }
       } catch (e, s) {
         Log.error("Data Sync", e, s);
-        _lastError = e.toString();
-        _addSyncLog('download', null, false, e.toString());
-        taskManager.failTask(task.id, e.toString());
-        return Res.error(e.toString());
+        return _backupFailure(DataSyncTaskType.download, e, taskId: task.id);
       }
     } finally {
       _isDownloading = false;
@@ -1120,6 +1274,8 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
   }
 
   Future<Res<bool>> syncData() async {
+    if (initialRestoreDeferred) return downloadData(userRestore: true);
+    BackgroundKeepAlive.instance.allowTransferBackground();
     var config = _validateConfig();
     if (config == null || config.isEmpty) {
       return uploadData();
@@ -1134,7 +1290,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
       if (file == null) {
         // Empty server: this device's data is the fleet's only copy. Mark
         // initial sync complete so the first publish isn't gated, then upload.
-        _markInitialSyncCompleted();
+        await _markInitialSyncCompleted();
         return uploadData();
       }
       if (_versionOfFileName(file.name!) > _dataVersion()) {
@@ -1153,10 +1309,13 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
     }
   }
 
-  Future<Res<List<RemoteBackupInfo>>> listRemoteBackups() async {
-    var config = _validateConfig();
+  Future<Res<List<RemoteBackupInfo>>> listRemoteBackups({List<String>? configuration}) async {
+    var config = configuration ?? _validateConfig();
     if (config == null) return const Res.error('Invalid WebDAV configuration');
     if (config.isEmpty) return const Res.error('WebDAV not configured');
+    if (config.length != 3 || config.any((value) => value.trim().isEmpty)) {
+      return const Res.error('Invalid WebDAV configuration');
+    }
     String url = config[0];
     String user = config[1];
     String pass = config[2];
@@ -1206,6 +1365,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
   }
 
   Future<Res<bool>> downloadSpecificBackup(String fileName) async {
+    BackgroundKeepAlive.instance.allowTransferBackground();
     if (_haveWaitingTask) return const Res(true);
     // Waits for image sync too — the apply below swaps the very SQLite files
     // image sync reads/writes.
@@ -1214,6 +1374,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
       await Future.delayed(const Duration(milliseconds: 100));
     }
     _haveWaitingTask = false;
+    final initialRestore = initialRestoreDeferred;
     _isDownloading = true;
     _lastError = null;
     notifyListeners();
@@ -1234,15 +1395,26 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
       try {
         var localFile = File(FilePath.join(App.cachePath, fileName));
         try {
-          await client.read2File(fileName, localFile.path);
+          await BackgroundKeepAlive.instance.runTransfer(
+            formatTaskStatus(title: 'Downloading data'.tl, detail: fileName),
+            (progress) => client.read2File(
+              fileName, localFile.path, onProgress: progress,
+            ),
+          );
           // Suppress the echo upload the manager re-inits would fire.
+          final syncCovers = !appdata.isSyncSkipped(ComicCoverStore.settingsKey);
           await applyBackup(
             () => importAppData(
               localFile,
               checkVersion: false,
-              restoreLocalComics: _syncLocalComics(),
+              restoreCustomCovers: syncCovers,
+              loadCustomCovers: (embedded) => WebdavCovers(client).restore(fileName, embedded),
+              restoreLocalComics: initialRestore || _syncLocalComics(),
+              mergeTranslations: initialRestore || _syncTranslations(),
+              userRestore: true,
             ),
           );
+          await _setCoversPending(!syncCovers);
         } finally {
           localFile.deleteIgnoreError();
         }
@@ -1259,13 +1431,17 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         // so a force upload here lands above everything on the server.)
         App.forceRebuild();
 
-        if (!_hasCompletedInitialSync()) _markInitialSyncCompleted();
+        if (initialRestore) {
+          appdata.settings['dataVersion'] = _versionOfFileName(fileName);
+          await appdata.saveData(false);
+        }
+        if (!_hasCompletedInitialSync()) await _markInitialSyncCompleted();
         _addSyncLog('download', fileName, true, null);
 
         // Release the download lock before the publish upload; uploadData
         // busy-waits on it otherwise.
         _isDownloading = false;
-        unawaited(uploadData(force: true));
+        if (!initialRestore) unawaited(uploadData(force: true));
 
         // Mirror downloadData: the backup only restores base app data. If the
         // user has image-pack sync enabled locally, download the comic image
@@ -1276,15 +1452,35 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
         return const Res(true);
       } catch (e, s) {
         Log.error("Data Sync", e, s);
-        _lastError = e.toString();
-        _addSyncLog('download', fileName, false, e.toString());
-        return Res.error(e.toString());
+        return _backupFailure(DataSyncTaskType.download, e, fileName: fileName);
       }
     } finally {
       _isDownloading = false;
       _maybeStopSyncKeepAlive();
       notifyListeners();
     }
+  }
+
+  static Future<void> _setCoversPending(bool pending) async {
+    if ((appdata.implicitData[Appdata.pendingCoversKey] == true) == pending) return;
+    appdata.implicitData[Appdata.pendingCoversKey] = pending;
+    await appdata.writeImplicitData();
+  }
+
+  Future<void> _restorePendingCovers(WebdavCovers sync, String backup) async {
+    if (appdata.implicitData[Appdata.pendingCoversKey] != true) return;
+    final covers = await sync.restoreLatest(backup);
+    await ComicCoverStore.requireFiles(covers);
+    final settings = <String, dynamic>{
+      ComicCollectionStore.settingsKey: appdata.settings[ComicCollectionStore.settingsKey],
+    };
+    ComicCoverStore.applyToSettings(settings, covers);
+    for (final entry in settings.entries) {
+      if (entry.value != null) appdata.settings[entry.key] = entry.value;
+    }
+    await appdata.saveData(false);
+    ComicCoverStore.notifyChanged();
+    await _setCoversPending(false);
   }
 
   /// Whether this device participates in local-comic-library (local.db) sync.
@@ -1294,6 +1490,11 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
   /// Defaults on to preserve prior behavior.
   static bool _syncLocalComics() =>
       appdata.settings['syncLocalComics'] != false;
+
+  /// Whether stored translations ride this device's sync. Off when the user
+  /// keeps them on this device via the skip-sync picker.
+  static bool _syncTranslations() =>
+      !appdata.isSyncSkipped(translationResultsField);
 
   bool _shouldSyncImages() {
     // Image packs are keyed to the local-comic manifest (local.db): a device
@@ -1307,6 +1508,7 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
   Timer? _imageSyncTimer;
 
   void _scheduleImageSync() {
+    if (_automaticTasksBlocked) return;
     if (!_shouldSyncImages()) return;
     _imageSyncTimer?.cancel();
     _imageSyncTimer = Timer(const Duration(seconds: 30), () {
@@ -1409,10 +1611,20 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
 
       File? file;
       try {
-        file = await exportVeneraComics([comic], includeImages: true);
+        file = await exportVeneraComics(
+          [comic],
+          includeImages: true,
+          includeTranslations: false,
+          includeCustomCovers: false,
+        );
         // Streamed: image packs are whole comic archives (often hundreds of
         // MB) — buffering one in RAM via readAsBytes was an OOM in waiting.
-        await client.writeFromFile(file.path, '/venera-comics/$fileName');
+        await _runSyncTransfer(
+          formatTaskStatus(title: 'Syncing images'.tl, detail: comic.title),
+          (progress) => writeFileStreamed(
+            client, file!, '/venera-comics/$fileName', onProgress: progress,
+          ),
+        );
         Log.info("Image Sync", "Uploaded: ${comic.title}");
       } catch (e, s) {
         failures++;
@@ -1461,9 +1673,13 @@ class DataSync with ChangeNotifier, WidgetsBindingObserver {
 
       var localFile = File(FilePath.join(App.cachePath, fileName));
       try {
-        await client.read2File(
-          '/venera-comics/$fileName', localFile.path);
-        await importVeneraComics(localFile);
+        await _runSyncTransfer(
+          formatTaskStatus(title: 'Syncing images'.tl, detail: comic.title),
+          (progress) => client.read2File(
+            '/venera-comics/$fileName', localFile.path, onProgress: progress,
+          ),
+        );
+        await importVeneraComics(localFile, importTranslations: false, importCustomCovers: false);
         Log.info("Image Sync", "Downloaded: ${comic.title}");
       } catch (e, s) {
         failures++;

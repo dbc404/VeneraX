@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:venera/components/components.dart';
+import 'package:venera/components/holiday_card.dart';
+import 'package:venera/components/holiday_decorations.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/background_keepalive.dart';
 import 'package:venera/foundation/battery_optimization.dart';
@@ -11,6 +13,7 @@ import 'package:venera/foundation/consts.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/history.dart';
+import 'package:venera/foundation/holiday.dart';
 import 'package:venera/foundation/home_layout.dart';
 import 'package:venera/foundation/image_translation/translation_service.dart';
 import 'package:venera/foundation/image_translation/translation_store.dart';
@@ -70,6 +73,18 @@ Widget _homeChevron(BuildContext context) {
     ),
   );
 }
+
+Comic _collectionAsComic(ComicCollection collection) => Comic(
+  collection.displayName,
+  collection.displayCover,
+  collection.id,
+  null,
+  const ['Collection'],
+  '@n comics'.tlParams({'n': collection.members.length}),
+  collection.sourceKey,
+  null,
+  null,
+);
 
 class _HomeSectionSurface extends StatelessWidget {
   const _HomeSectionSurface({required this.child});
@@ -153,31 +168,121 @@ class _HomeSectionTitle extends StatelessWidget {
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key, this.now = DateTime.now});
+
+  final DateTime Function() now;
 
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool editMode = false;
 
   late List<HomeSectionConfig> layout;
+  HolidayOccurrence? _holiday;
+  Timer? _holidayTimer;
+  DialogRoute<void>? _holidayCard;
+  final _snow = OverlayPortalController();
+  bool _suspended = false;
 
   @override
   void initState() {
+    super.initState();
     layout = normalizeHomeLayout();
     appdata.settings.addListener(_onSettingsChanged);
-    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _refreshHoliday();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _holidayTimer?.cancel();
+    final card = _holidayCard;
+    if (card != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (card.isActive) card.navigator?.removeRoute(card);
+      });
+    }
     appdata.settings.removeListener(_onSettingsChanged);
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _suspended =
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached;
+    if (_suspended) {
+      _holidayTimer?.cancel();
+    } else {
+      _refreshHoliday();
+    }
+  }
+
+  void _refreshHoliday() {
+    _holidayTimer?.cancel();
+    HolidayOccurrence? next;
+    if (appdata.settings['holidayEffects'] != false) {
+      final now = widget.now();
+      next = holidayAt(now);
+      if (next?.dismissalKey == appdata.settings['dismissedHoliday']) {
+        next = null;
+      }
+      if (!_suspended) {
+        final midnight = DateTime(now.year, now.month, now.day + 1);
+        final remaining = midnight.difference(now);
+        // Also follow clock or time-zone changes while the desktop stays open.
+        const recheck = Duration(minutes: 1);
+        _holidayTimer = Timer(
+          remaining < recheck ? remaining : recheck,
+          _refreshHoliday,
+        );
+      }
+    }
+    if (next == _holiday) return;
+    setState(() => _holiday = next);
+    if (next?.holiday == Holiday.christmas) {
+      _snow.show();
+    } else if (_snow.isShowing) {
+      _snow.hide();
+    }
+    final card = _holidayCard;
+    if (card != null && card.isActive) card.navigator?.removeRoute(card);
+  }
+
+  Future<void> _openHolidayCard() async {
+    _refreshHoliday();
+    final occurrence = _holiday;
+    if (occurrence == null || _holidayCard != null) return;
+    final christmas = occurrence.holiday == Holiday.christmas;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final route = DialogRoute<void>(
+      context: context,
+      themes: InheritedTheme.capture(from: context, to: navigator.context),
+      builder: (dialogContext) => HolidayCard(
+        christmas: christmas,
+        year: occurrence.year,
+        greeting: (christmas ? 'Merry Christmas' : 'Happy New Year').tl,
+        backLabel: 'Back to home'.tl,
+        dismissLabel: 'Turn off effects for this holiday'.tl,
+        onBack: () => Navigator.of(dialogContext).pop(),
+        onDismiss: () {
+          appdata.settings['dismissedHoliday'] = occurrence.dismissalKey;
+          unawaited(appdata.saveData());
+        },
+      ),
+    );
+    setState(() => _holidayCard = route);
+    await navigator.push(route);
+    await route.completed;
+    if (mounted) setState(() => _holidayCard = null);
+  }
+
   void _onSettingsChanged() {
+    _refreshHoliday();
     // Re-read the layout when settings change (e.g. edited from the Appearance
     // settings page, or a new layout arrived via WebDAV sync download). Skip
     // while editing so an incoming sync doesn't yank the list out from under
@@ -254,11 +359,18 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
+    final animateHoliday =
+        _holiday != null &&
+        _holidayCard == null &&
+        (ModalRoute.isCurrentOf(context) ?? true);
     var slivers = <Widget>[
       SliverPadding(padding: EdgeInsets.only(top: context.padding.top)),
       _SearchBar(
         editing: editMode,
         onEdit: editMode ? _exitEditMode : _enterEditMode,
+        holiday: _holiday?.holiday,
+        animateHoliday: animateHoliday,
+        onOpenCard: _openHolidayCard,
       ),
     ];
     if (editMode) {
@@ -310,14 +422,26 @@ class _HomePageState extends State<HomePage> {
           _exitEditMode();
         }
       },
-      child: Padding(
-        padding: EdgeInsets.symmetric(
-          horizontal: context.width > changePoint ? 16 : 0,
+      child: OverlayPortal(
+        controller: _snow,
+        overlayChildBuilder: (_) => Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: TickerMode(
+            enabled: animateHoliday,
+            child: const HolidaySnowbank(),
+          ),
         ),
-        // The main pane already supplies the correct width beside the sidebar.
-        // Keep the feed fluid so wide desktop windows do not leave a centered
-        // column and a large unused area on the right.
-        child: SizedBox(width: double.infinity, child: widget),
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: context.width > changePoint ? 16 : 0,
+          ),
+          // The main pane already supplies the correct width beside the sidebar.
+          // Keep the feed fluid so wide desktop windows do not leave a centered
+          // column and a large unused area on the right.
+          child: SizedBox(width: double.infinity, child: widget),
+        ),
       ),
     );
   }
@@ -339,11 +463,18 @@ class _HomeEditBanner extends StatelessWidget {
           color: context.colorScheme.primaryContainer.toOpacity(0.4),
           borderRadius: BorderRadius.circular(8),
         ),
-        child: Row(
+        child: OverflowBar(
+          alignment: MainAxisAlignment.spaceBetween,
+          overflowAlignment: OverflowBarAlignment.start,
           children: [
-            const Icon(Icons.edit_outlined, size: 20),
-            const SizedBox(width: 12),
-            Expanded(child: Text('Edit Home'.tl, style: ts.s16)),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.edit_outlined, size: 20),
+                const SizedBox(width: 12),
+                Flexible(child: Text('Edit Home'.tl, style: ts.s16)),
+              ],
+            ),
             TextButton(onPressed: onReset, child: Text('Reset to Default'.tl)),
             FilledButton(onPressed: onDone, child: Text('Done'.tl)),
           ],
@@ -430,54 +561,159 @@ class _AllHiddenHint extends StatelessWidget {
 }
 
 class _SearchBar extends StatelessWidget {
-  const _SearchBar({required this.editing, required this.onEdit});
+  const _SearchBar({
+    required this.editing,
+    required this.onEdit,
+    required this.holiday,
+    required this.animateHoliday,
+    required this.onOpenCard,
+  });
 
   final bool editing;
   final VoidCallback onEdit;
+  final Holiday? holiday;
+  final bool animateHoliday;
+  final VoidCallback onOpenCard;
+
+  static const double _entryWidth = 48;
 
   @override
   Widget build(BuildContext context) {
     final double height = AppSearchField.defaultHeight;
-    return SliverToBoxAdapter(
-      child: Container(
-        height: height,
-        margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(
-              child: AppSearchField(
-                height: height,
-                onTap: () {
-                  context.to(() => const SearchPage());
-                },
-              ),
+    final christmas = holiday == Holiday.christmas;
+    final controls = Container(
+      height: height,
+      margin: const EdgeInsets.all(8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: AppSearchField(
+              height: height,
+              trailing: holiday == null
+                  ? null
+                  : SizedBox(
+                      width: _entryWidth,
+                      height: height,
+                      child: IconButton(
+                        padding: EdgeInsets.zero,
+                        tooltip: 'Open holiday card'.tl,
+                        icon: HolidayEntryIcon(christmas: christmas),
+                        onPressed: onOpenCard,
+                      ),
+                    ),
+              onTap: () {
+                context.to(() => const SearchPage());
+              },
             ),
-            _SyncButton(height: height),
-            Padding(
-              padding: const EdgeInsets.only(left: 8),
-              child: SizedBox.square(
-                dimension: height,
-                child: Material(
-                  color: context.colorScheme.surfaceContainerHigh,
-                  shape: const CircleBorder(),
-                  clipBehavior: Clip.antiAlias,
-                  child: IconButton(
-                    onPressed: onEdit,
-                    tooltip: editing ? 'Done'.tl : 'Edit Home'.tl,
-                    style: IconButton.styleFrom(
-                      fixedSize: Size.square(height),
-                      foregroundColor: context.colorScheme.onSurfaceVariant,
-                    ),
-                    icon: Icon(
-                      editing ? Icons.check_rounded : Icons.tune_rounded,
-                    ),
+          ),
+          _SyncButton(height: height),
+          Padding(
+            padding: const EdgeInsets.only(left: 8),
+            child: SizedBox.square(
+              dimension: height,
+              child: Material(
+                color: context.colorScheme.surfaceContainerHigh,
+                shape: const CircleBorder(),
+                clipBehavior: Clip.antiAlias,
+                child: IconButton(
+                  onPressed: onEdit,
+                  tooltip: editing ? 'Done'.tl : 'Edit Home'.tl,
+                  style: IconButton.styleFrom(
+                    fixedSize: Size.square(height),
+                    foregroundColor: context.colorScheme.onSurfaceVariant,
+                  ),
+                  icon: Icon(
+                    editing ? Icons.check_rounded : Icons.tune_rounded,
                   ),
                 ),
               ),
             ),
-          ],
-        ),
+          ),
+        ],
+      ),
+    );
+    return SliverToBoxAdapter(
+      child: Stack(
+        children: [
+          controls,
+          if (holiday != null)
+            Positioned.fill(
+              child: TickerMode(
+                enabled: animateHoliday,
+                child: ListenableBuilder(
+                  listenable: DataSync(),
+                  builder: (context, _) => LayoutBuilder(
+                    builder: (context, constraints) {
+                      final edit = Rect.fromLTWH(
+                        constraints.maxWidth - 8 - height,
+                        8,
+                        height,
+                        height,
+                      );
+                      final syncWidth = DataSync().isConfigured
+                          ? height + 8
+                          : 0.0;
+                      final search = Rect.fromLTRB(
+                        8,
+                        8,
+                        edit.left - 8 - syncWidth,
+                        edit.bottom,
+                      );
+                      final label = TextPainter(
+                        text: TextSpan(
+                          text: 'Search'.tl,
+                          style: DefaultTextStyle.of(
+                            context,
+                          ).style.merge(ts.s16),
+                        ),
+                        textDirection: Directionality.of(context),
+                        textScaler: MediaQuery.textScalerOf(context),
+                        maxLines: 1,
+                      )..layout();
+                      final labelWidth = (48 + label.width + 2).clamp(
+                        0.0,
+                        (search.width - _entryWidth).clamp(
+                          0.0,
+                          double.infinity,
+                        ),
+                      );
+                      final labelHeight = label.height < 24
+                          ? 24.0
+                          : label.height;
+                      label.dispose();
+                      return HolidayToolbarTrim(
+                        christmas: christmas,
+                        searchBounds: search,
+                        settingsBounds: edit,
+                        protectedAreas: [
+                          Rect.fromLTWH(
+                            search.left + 12,
+                            search.center.dy - labelHeight / 2,
+                            (labelWidth - 12).clamp(0.0, double.infinity),
+                            labelHeight,
+                          ),
+                          Rect.fromCenter(
+                            center: Offset(
+                              search.right - _entryWidth / 2,
+                              search.center.dy,
+                            ),
+                            width: 35,
+                            height: 37,
+                          ),
+                          Rect.fromCenter(
+                            center: edit.center,
+                            width: 26,
+                            height: 26,
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -524,7 +760,7 @@ class _SyncButtonState extends State<_SyncButton> with WidgetsBindingObserver {
       // a cheap readDir and only pulls when the server holds newer data; the
       // per-device tier governs uploads only (those settle points live inside
       // DataSync's own lifecycle observer).
-      if (!DataSync().isConfigured) return;
+      if (!DataSync().isConfigured || DataSync().initialRestoreDeferred) return;
       if (DateTime.now().difference(lastCheck) > const Duration(minutes: 10)) {
         lastCheck = DateTime.now();
         DataSync().downloadData();
@@ -587,6 +823,7 @@ class _SyncButtonState extends State<_SyncButton> with WidgetsBindingObserver {
                       context: App.rootContext,
                       builder: (context) => ContentDialog(
                         title: "Error".tl,
+                        tone: DialogTone.error,
                         // A background op may clear lastError between the tap
                         // and this dialog building — don't null-assert.
                         content: Text(
@@ -695,7 +932,8 @@ class _HistoryState extends State<_History> {
                   scrollDirection: Axis.horizontal,
                   itemCount: history.length,
                   itemBuilder: (context, index) {
-                    final heroID = history[index].id.hashCode;
+                    final heroID =
+                        'home:history:${history[index].type.value}:${history[index].id}';
                     return SimpleComicTile(
                       comic: history[index],
                       heroID: heroID,
@@ -829,7 +1067,8 @@ class _ReadLaterState extends State<_ReadLater> {
               scrollDirection: Axis.horizontal,
               itemCount: items.length,
               itemBuilder: (context, index) {
-                final heroID = items[index].id.hashCode;
+                final heroID =
+                    'home:readLater:${items[index].type.value}:${items[index].id}';
                 return SimpleComicTile(
                   comic: items[index],
                   heroID: heroID,
@@ -986,27 +1225,109 @@ class _Local extends StatefulWidget {
 }
 
 class _LocalState extends State<_Local> {
-  late List<LocalComic> local;
+  static const _previewCount = 20;
+
+  List<LocalComic> local = const [];
   late int count;
 
+  /// Local reading records when a "last read" preview was built.
+  String? _readOrder;
+
+  bool _sizing = false;
+  bool _sizeAgain = false;
+  bool _hasImages = false;
+  bool _checkingImages = false;
+  bool _checkImagesAgain = false;
+
+  /// Follows the order picked on the local comics page (#351).
+  void _load() {
+    final sort = LocalManager().sortType;
+    count = LocalManager().count;
+    if (sort.isSize) {
+      if (local.isEmpty) local = LocalManager().getRecent();
+      unawaited(_sortBySize());
+      return;
+    }
+    if (sort == LocalSortType.lastRead) {
+      _readOrder = HistoryManager().localReadOrderKey();
+    }
+    local = sort == LocalSortType.defaultSort
+        ? LocalManager().getRecent()
+        : LocalManager().getComics(sort).take(_previewCount).toList();
+  }
+
   void onLocalComicsChange() {
-    setState(() {
-      local = LocalManager().getRecent();
-      count = LocalManager().count;
-    });
+    setState(_load);
+    unawaited(_checkImages());
+  }
+
+  Future<void> _checkImages() async {
+    if (_checkingImages) {
+      _checkImagesAgain = true;
+      return;
+    }
+    _checkingImages = true;
+    try {
+      do {
+        _checkImagesAgain = false;
+        final hasImages = await LocalManager().hasComicsWithImages();
+        if (!mounted) return;
+        if (!_checkImagesAgain && _hasImages != hasImages) {
+          setState(() => _hasImages = hasImages);
+        }
+      } while (_checkImagesAgain);
+    } finally {
+      _checkingImages = false;
+    }
+  }
+
+  /// Page turns in the comic already in front leave the order alone.
+  void _onHistoryChange() {
+    if (LocalManager().sortType != LocalSortType.lastRead) return;
+    if (HistoryManager().localReadOrderKey() == _readOrder) return;
+    setState(_load);
+  }
+
+  /// Sizes come from the folders, so the previous order stays until a scan
+  /// finishes; changes during a scan rerun it once.
+  Future<void> _sortBySize() async {
+    if (_sizing) {
+      _sizeAgain = true;
+      return;
+    }
+    _sizing = true;
+    try {
+      do {
+        _sizeAgain = false;
+        final sort = LocalManager().sortType;
+        if (!sort.isSize) return;
+        final sorted = await sortLocalComicsBySize(
+          LocalManager().getComics(LocalSortType.defaultSort),
+          descending: sort == LocalSortType.sizeDesc,
+        );
+        if (!mounted) return;
+        if (!_sizeAgain && LocalManager().sortType == sort) {
+          setState(() => local = sorted.take(_previewCount).toList());
+        }
+      } while (_sizeAgain);
+    } finally {
+      _sizing = false;
+    }
   }
 
   @override
   void initState() {
-    local = LocalManager().getRecent();
-    count = LocalManager().count;
+    _load();
+    unawaited(_checkImages());
     LocalManager().addListener(onLocalComicsChange);
+    HistoryManager().addListener(_onHistoryChange);
     super.initState();
   }
 
   @override
   void dispose() {
     LocalManager().removeListener(onLocalComicsChange);
+    HistoryManager().removeListener(_onHistoryChange);
     super.dispose();
   }
 
@@ -1031,7 +1352,7 @@ class _LocalState extends State<_Local> {
                     const SizedBox(width: 12),
                     _HomeSectionTitle(title: 'Local'.tl, count: count),
                     _LocalImportButton(onPressed: import),
-                    if (LocalManager().hasComicsWithImages())
+                    if (_hasImages)
                       _LocalExportButton(
                         onPressed: () {
                           context.to(() => const LocalComicsPage());
@@ -1048,7 +1369,8 @@ class _LocalState extends State<_Local> {
                     scrollDirection: Axis.horizontal,
                     itemCount: local.length,
                     itemBuilder: (context, index) {
-                      final heroID = local[index].id.hashCode;
+                      final heroID =
+                          'home:local:${local[index].comicType.value}:${local[index].id}';
                       return SimpleComicTile(
                         comic: local[index],
                         heroID: heroID,
@@ -1177,16 +1499,54 @@ class _ImportComicsWidgetState extends State<ImportComicsWidget> {
 
   bool cancelled = false;
 
+  ImportComicProgress? progress;
+
   @override
   void dispose() {
     loading = false;
     super.dispose();
   }
 
+  void _onProgress(ImportComicProgress value) {
+    BackgroundKeepAlive.instance.update(
+      BackgroundKeepAlive.tagComicImport,
+      formatTaskStatus(title: value.message, detail: value.current),
+    );
+    if (mounted) setState(() => progress = value);
+  }
+
+  Widget _buildProgress() {
+    final current = progress;
+    if (current == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(current.message, style: ts.s16),
+        const SizedBox(height: 12),
+        LinearProgressIndicator(
+          value: current.value,
+          backgroundColor: context.colorScheme.surfaceContainer,
+        ),
+        if (current.current != null) ...[
+          const SizedBox(height: 8),
+          Text(
+            current.current!,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: ts.s14.withColor(context.colorScheme.outline),
+          ),
+        ],
+      ],
+    ).paddingHorizontal(16);
+  }
+
   @override
   Widget build(BuildContext context) {
     String info = [
-      "Select comic files (cbz, zip, 7z, cb7, or .venera_comics).".tl,
+      "Select comic files (cbz, zip, 7z, cb7, pdf, or .venera_comics).".tl,
       "Select a folder; single/multiple will be detected.".tl,
       "Select an EhViewer database and a download folder.".tl,
       "Scan the current local path and restore the local database.".tl,
@@ -1202,11 +1562,7 @@ class _ImportComicsWidgetState extends State<ImportComicsWidget> {
       dismissible: !loading,
       title: "Import Comics".tl,
       content: loading
-          ? SizedBox(
-              width: 600,
-              height: height,
-              child: const Center(child: CircularProgressIndicator()),
-            )
+          ? SizedBox(width: 600, height: height, child: _buildProgress())
           : RadioGroup<int>(
               groupValue: type,
               onChanged: (value) {
@@ -1255,12 +1611,18 @@ class _ImportComicsWidgetState extends State<ImportComicsWidget> {
                     ).paddingHorizontal(8),
                   const SizedBox(height: 8),
                   Text(info).paddingHorizontal(24),
+                  if (type == 0)
+                    Text(
+                      'PDF pages are converted to images in the app local path.'
+                          .tl,
+                    ).paddingHorizontal(24),
                 ],
               ),
             ),
       actions: [
         Button.text(
           child: Row(
+            mainAxisSize: MainAxisSize.min,
             children: [
               Icon(
                 Icons.help_outline,
@@ -1278,7 +1640,7 @@ class _ImportComicsWidgetState extends State<ImportComicsWidget> {
               title: "Import Comics".tl,
             );
           },
-        ).fixWidth(90).paddingRight(8),
+        ).paddingRight(8),
         Button.filled(
           isLoading: loading,
           onPressed: selectAndImport,
@@ -1293,22 +1655,24 @@ class _ImportComicsWidgetState extends State<ImportComicsWidget> {
 
     setState(() {
       loading = true;
+      progress = null;
     });
     // Keep the process alive across backgrounding while a comic import runs
     // (Android only; no-op elsewhere). Started here, on the foreground tap, so
     // the foreground service isn't subject to background-start restrictions.
     // Empty status => the native service shows its localized default body under
-    // the localized "Importing comics" title; this flow has no per-item progress.
+    // the localized "Importing comics" title until the import reports progress.
     BackgroundKeepAlive.instance.update(BackgroundKeepAlive.tagComicImport, '');
     var importer = ImportComic(
       selectedFolder: selectedFolder,
       copyToLocal: copyToLocalFolder,
+      onProgress: _onProgress,
     );
     bool result;
     try {
       result = switch (type) {
         0 => await importer.files(),
-        1 => await _importFolderWithConfirm(importer),
+        1 => await importer.importFolder(_chooseMultiple),
         2 => await importer.ehViewer(),
         3 => await importer.localDownloads(),
         int() => true,
@@ -1316,6 +1680,7 @@ class _ImportComicsWidgetState extends State<ImportComicsWidget> {
     } finally {
       BackgroundKeepAlive.instance.remove(BackgroundKeepAlive.tagComicImport);
     }
+    if (!mounted) return;
     if (result) {
       context.pop();
     } else {
@@ -1325,16 +1690,8 @@ class _ImportComicsWidgetState extends State<ImportComicsWidget> {
     }
   }
 
-  Future<bool> _importFolderWithConfirm(ImportComic importer) async {
-    final r = await importer.inspectFolder();
-    if (r == null) return false;
-    if (r.kind == 'venera_comics') {
-      return importer.multipleVeneraComicsFromDir(r.dir);
-    }
-    if (r.kind == 'cbz') {
-      return importer.multipleCbzFromDir(r.dir);
-    }
-    bool asMulti = r.guessMulti;
+  Future<bool?> _chooseMultiple(bool asMulti) async {
+    if (!mounted) return null;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -1374,8 +1731,7 @@ class _ImportComicsWidgetState extends State<ImportComicsWidget> {
         ),
       ),
     );
-    if (confirmed != true) return false;
-    return importer.directoryAt(r.dir, single: !asMulti);
+    return confirmed == true ? asMulti : null;
   }
 }
 
@@ -1479,20 +1835,26 @@ class _Collections extends StatefulWidget {
 }
 
 class _CollectionsState extends State<_Collections> {
+  void _onSettingsChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _onCollectionsChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     appdata.settings.addListener(_onSettingsChanged);
+    ComicCollectionStore.changes.addListener(_onCollectionsChanged);
     super.initState();
   }
 
   @override
   void dispose() {
     appdata.settings.removeListener(_onSettingsChanged);
+    ComicCollectionStore.changes.removeListener(_onCollectionsChanged);
     super.dispose();
-  }
-
-  void _onSettingsChanged() {
-    if (mounted) setState(() {});
   }
 
   @override
@@ -1529,58 +1891,36 @@ class _CollectionsState extends State<_Collections> {
                 ),
               ).paddingHorizontal(16),
             ),
-            for (final c in shown) ...[
-              Divider(
-                height: 0.6,
-                thickness: 0.6,
-                color: context.colorScheme.outlineVariant.toOpacity(0.5),
-              ),
-              _buildRow(c),
-            ],
+            if (shown.isNotEmpty)
+              SizedBox(
+                height: _homeComicTileSize(context).height + 4,
+                child: ListView.builder(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: shown.length,
+                  itemBuilder: (context, index) {
+                    final collection = shown[index];
+                    final heroID = Object.hash('collection', collection.id);
+                    return SimpleComicTile(
+                      comic: _collectionAsComic(collection),
+                      heroID: heroID,
+                      width: _homeComicTileSize(context).width,
+                      height: _homeComicTileSize(context).height,
+                      onTap: () => App.mainNavigatorKey?.currentContext?.to(
+                        () => ComicPage(
+                          id: collection.id,
+                          sourceKey: collection.sourceKey,
+                          cover: collection.displayCover,
+                          title: collection.displayName,
+                          heroID: heroID,
+                        ),
+                      ),
+                    ).paddingHorizontal(8).paddingVertical(2);
+                  },
+                ),
+              ).paddingHorizontal(8).paddingBottom(16),
           ],
         ),
       ),
-    );
-  }
-
-  Widget _buildRow(ComicCollection collection) {
-    return InkWell(
-      onTap: () {
-        App.mainNavigatorKey?.currentContext?.to(
-          () => ComicPage(
-            id: collection.id,
-            sourceKey: collection.sourceKey,
-            cover: collection.displayCover,
-            title: collection.displayName,
-          ),
-        );
-      },
-      child: SizedBox(
-        height: 48,
-        child: Row(
-          children: [
-            Icon(
-              Icons.library_books_outlined,
-              size: 18,
-              color: context.colorScheme.outline,
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                collection.displayName,
-                style: ts.s14,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              "@n comics".tlParams({'n': collection.members.length}),
-              style: ts.s12.copyWith(color: context.colorScheme.outline),
-            ),
-          ],
-        ),
-      ).paddingHorizontal(16),
     );
   }
 }

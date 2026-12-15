@@ -5,17 +5,25 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_saf/flutter_saf.dart';
 import 'package:venera/foundation/app.dart';
+import 'package:venera/foundation/app_shortcuts.dart';
 import 'package:venera/foundation/cache_manager.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
+import 'package:venera/foundation/eink_screen.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/image_enhance_shader.dart';
 import 'package:venera/foundation/image_translation/pre_translation_tasks.dart';
 import 'package:venera/foundation/js_engine.dart';
+import 'package:venera/foundation/launcher_icon.dart';
 import 'package:venera/foundation/log.dart';
+import 'package:venera/foundation/onboarding.dart';
+import 'package:venera/foundation/follow_updates_scheduler.dart';
 import 'package:venera/foundation/related_source_tasks.dart';
+import 'package:venera/foundation/reading_widget.dart';
+import 'package:venera/foundation/session_guard.dart';
 import 'package:venera/network/app_dio_io.dart';
 import 'package:venera/network/cookie_jar.dart';
 import 'package:venera/pages/comic_source_page.dart';
+import 'package:venera/pages/diagnostics_page.dart';
 import 'package:venera/pages/follow_updates_page.dart';
 import 'package:venera/pages/settings/settings_page.dart';
 import 'package:venera/utils/app_links.dart';
@@ -42,9 +50,16 @@ extension _FutureInit<T> on Future<T> {
 
 /// Critical initialization that must complete before UI renders.
 /// Only includes what's needed for theme, locale, and basic app state.
-Future<void> init() async {
-  await App.init().wait();
-  if (App.isAndroid) {
+Future<void> init({bool interactive = true}) async {
+  // The recovery page has already done this when it prepared a report.
+  if (!App.isInitialized) await App.init().wait();
+  // Has to happen during this launch: the next one overwrites that run's log.
+  unawaited(SessionGuard.archivePreviousRun());
+  // Never load shared state before the background extension has released it.
+  await FollowUpdatesScheduler.acquireUiData();
+  if (interactive) await OnboardingStore.instance.load(App.dataPath);
+  await LauncherIconService.initialize().wait();
+  if (App.isAndroid || App.isOhos || App.isIOS || App.isMacOS) {
     startAppLinkCapture();
   }
   await appdata.init().wait();
@@ -84,9 +99,7 @@ Future<void> initDeferred() async {
     CacheManager().setLimitSize(appdata.settings['cacheSize']);
     RelatedSourceTaskManager.instance;
     _checkOldConfigs();
-    _autoCleanHistory();
     if (App.isAndroid) {
-      initAndroidExtras();
       await trySetHighRefreshRate();
     }
     FlutterError.onError = (details) {
@@ -96,6 +109,7 @@ Future<void> initDeferred() async {
   } catch (e, s) {
     Log.error("init", "$e\n$s");
   } finally {
+    SessionGuard.step('init.deferred');
     deferredInitCompleter.complete();
   }
 }
@@ -178,10 +192,33 @@ Future<void> _checkAppUpdates() async {
 }
 
 void checkUpdates() {
+  // Safe mode leaves out what the app would start by itself.
+  if (SessionGuard.safeMode) return;
   // Delay to make sure navigator context is ready for update dialogs.
   Future.delayed(const Duration(seconds: 2), _checkAppUpdates).wait();
   FollowUpdatesService.initChecker();
   PreTranslationTaskManager.instance.resumePendingTasks();
+}
+
+/// Start navigation and scheduled work after setup, agreement and app unlock.
+void startInteractiveServices() {
+  showAbnormalExitNotice();
+  if (SessionGuard.safeMode) {
+    showSafeModeNotice();
+  } else {
+    _autoCleanHistory();
+    ReadingWidgetService.instance.start();
+  }
+  if (App.isAndroid) initAndroidExtras();
+  if (App.isOhos) {
+    handleLinks();
+    handleTextShare();
+    handleNotificationRoute();
+  }
+  if (App.isIOS || App.isMacOS) handleLinks();
+  if (App.isIOS) handleNotificationRoute();
+  AppShortcuts.start();
+  checkUpdates();
 }
 
 Future<void> initPlatformServices() async {
@@ -200,6 +237,8 @@ void initAndroidExtras() {
   handleLinks();
   handleTextShare();
   handleNotificationRoute();
+  // Settled before settings or search ask whether to offer the ripple.
+  unawaited(EinkPanel.probeRipple());
 }
 
 Future<void> trySetHighRefreshRate() async {

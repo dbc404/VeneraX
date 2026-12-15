@@ -15,6 +15,7 @@ import 'package:venera/foundation/comic_source/webdav_source.dart';
 import 'package:venera/foundation/webdav_library_store.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/history.dart';
+import 'package:venera/foundation/image_translation/translation_store.dart';
 import 'package:venera/foundation/res.dart';
 import 'package:venera/foundation/source_platform.dart';
 import 'package:venera/pages/category_comics_page.dart';
@@ -222,6 +223,7 @@ class ComicSourceManager with ChangeNotifier, Init {
   Future<void> doInit() async {
     await JsEngine().ensureInit();
     ComicSourceLibraryManager.migrateIfNeeded();
+    adoptSyncedProvenance();
     WebdavLibraryStore.migrateIfNeeded();
     // WebDAV comic libraries are native (non-script) sources, so they are
     // registered directly rather than parsed from disk. Registered before the
@@ -237,6 +239,7 @@ class ComicSourceManager with ChangeNotifier, Init {
       _applyOrder();
       return;
     }
+    final backgroundSources = <ComicSource>[];
     await for (var entity in Directory(path).list()) {
       if (entity is File && entity.path.endsWith(".js")) {
         try {
@@ -244,7 +247,10 @@ class ComicSourceManager with ChangeNotifier, Init {
             await entity.readAsString(),
             entity.absolute.path,
           );
-          _addParsedSource(source, entity.name);
+          final added = _addParsedSource(source, entity.name);
+          if (added && App.isBackgroundTask) {
+            backgroundSources.add(source);
+          }
         } catch (e, s) {
           if (e is ComicSourceParseException && e.isRecoverable) {
             _logRecoverableParseWarning(entity.name, e);
@@ -257,6 +263,21 @@ class ComicSourceManager with ChangeNotifier, Init {
     // Directory listing order is filesystem-defined, so the arrangement has to
     // be re-applied after the scan on every startup and reload.
     _applyOrder();
+    // Register all sources before init; slow sources share one timeout window.
+    await Future.wait(
+      backgroundSources.map((source) async {
+        try {
+          final initialized = JsEngine().runCode(
+            'ComicSource.sources.${source.key}.init()',
+          );
+          if (initialized is Future) {
+            await initialized.timeout(const Duration(seconds: 20));
+          }
+        } catch (e, s) {
+          Log.error('ComicSource', e, s);
+        }
+      }),
+    );
   }
 
   Future reload() async {
@@ -438,15 +459,30 @@ class ComicSourceManager with ChangeNotifier, Init {
     }
   }
 
-  /// Origin/offering libraries for an installed source. Backed by the
-  /// device-local settings store (not synced), so it survives an update-reload
-  /// (which removes and re-adds the same key) and only clears on a genuine
-  /// uninstall.
+  /// Origin/offering libraries for an installed source. Backed by the settings
+  /// store, so it survives an update-reload (which removes and re-adds the same
+  /// key) and only clears on a genuine uninstall. The offering list and the
+  /// resolved winner are device-local; the install origin travels with backups
+  /// and sync, see [adoptSyncedProvenance].
   SourceProvenance? provenanceFor(String key) =>
       ComicSourceLibraryManager.provenanceFor(key);
 
   void updateProvenance(String key, SourceProvenance provenance) {
     ComicSourceLibraryManager.setProvenance(key, provenance);
+    notifyListeners();
+  }
+
+  /// Adopts the install-origin declarations carried by an imported backup or a
+  /// sync download, then drops the cached update state of every source whose
+  /// governing library changed: a pending badge or a download URL resolved for
+  /// the previous library would otherwise install that library's variant before
+  /// the next check recomputes the winner.
+  void adoptSyncedProvenance() {
+    final changed = ComicSourceLibraryManager.adoptSyncedOrigins();
+    if (changed.isEmpty) return;
+    for (final key in changed) {
+      clearAvailableUpdate(key);
+    }
     notifyListeners();
   }
 
@@ -495,6 +531,23 @@ class ComicSource {
 
   /// Load comic info.
   final LoadComicFunc? loadComicInfo;
+
+  /// App preference, independent of source script updates.
+  String get followUpdatesMode {
+    final modes = appdata.settings['followUpdatesSourceModes'];
+    return modes is Map && modes[key] == 'chapter' ? 'chapter' : 'date';
+  }
+
+  set followUpdatesMode(String mode) {
+    if (mode != 'date' && mode != 'chapter') {
+      throw ArgumentError.value(mode, 'mode');
+    }
+    final modes = appdata.settings['followUpdatesSourceModes'];
+    appdata.settings['followUpdatesSourceModes'] = <String, dynamic>{
+      if (modes is Map) ...Map<String, dynamic>.from(modes),
+      key: mode,
+    };
+  }
 
   final ComicThumbnailLoader? loadComicThumbnail;
 
@@ -568,6 +621,13 @@ class ComicSource {
   bool _haveWaitingTask = false;
 
   Future<void> saveData() async {
+    if (App.isBackgroundTask) {
+      final file = File("${App.dataPath}/comic_source/$key.data");
+      file.parent.createSync(recursive: true);
+      writeStringAtomicSync(file.path, jsonEncode(data));
+      DataSync().requestAutoUpload();
+      return;
+    }
     if (_haveWaitingTask) return;
     while (_isSaving) {
       _haveWaitingTask = true;
@@ -647,7 +707,7 @@ class ComicSource {
     this.settings,
     this.loadComicInfo,
     this.loadComicThumbnail,
-    this.loadComicPages,
+    LoadComicPagesFunc? loadComicPages,
     this.getImageLoadingConfig,
     this.getThumbnailLoadingConfig,
     this.filePath,
@@ -669,7 +729,29 @@ class ComicSource {
     this.enableTagsTranslate,
     this.starRatingFunc,
     this.archiveDownloader,
-  );
+  ) : loadComicPages = loadComicPages == null
+           ? null
+           : ((id, ep) async {
+               final result = await loadComicPages(id, ep);
+               // A collection can return an incomplete downloaded member.
+               final localCollection =
+                   ComicCollectionStore.isCollectionSourceKey(key) &&
+                   !result.error &&
+                   result.data.any((page) => page.startsWith('file://'));
+               if (!result.error && !localCollection) {
+                 final store = TranslationStore();
+                 if (store.recordChapterPageCount(
+                       key,
+                       id,
+                       ep ?? '0',
+                       result.data.length,
+                     ) &&
+                     store.hasTranslationsForComic(key, id)) {
+                   DataSync().onTranslationsChanged();
+                 }
+               }
+               return result;
+             });
 }
 
 class AccountConfig {
